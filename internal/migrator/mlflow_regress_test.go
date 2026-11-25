@@ -2,6 +2,8 @@ package migrator
 
 import (
 	"context"
+	"fmt"
+	"os"
 	"path/filepath"
 	"testing"
 
@@ -113,5 +115,39 @@ func TestMLflowImporter_ImportsParentsBeforeChildren(t *testing.T) {
 	}
 	if child.ParentRunID != "parent" {
 		t.Fatalf("child.ParentRunID = %q, want %q", child.ParentRunID, "parent")
+	}
+}
+
+func TestLegacyCheckpointRequiresOriginalScopeAndReplaysPartialRun(t *testing.T) {
+	srv, source := newFakeMLflow(t)
+	defer srv.Close()
+	source.experiments = []mlflowExperiment{{ExperimentID: "1", Name: "older"}}
+	source.runs["1"] = []mlflowRun{{Info: mlflowRunInfo{RunID: "r1", ExperimentID: "1", Status: "FINISHED"}, Data: mlflowRunData{Metrics: []mlflowMetric{{Key: "loss"}}}}}
+	source.history["r1:loss"] = []mlflowMetric{{Key: "loss", Value: 0.5, Timestamp: 100}}
+	ctx := context.Background()
+	st := inMemStoreWithGet{newInMemStore()}
+	id, err := st.CreateExperiment(ctx, &model.Experiment{Name: "older", WorkspaceID: "default"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, &model.Run{ID: "r1", ExperimentID: id}); err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	old := fmt.Sprintf(`{"imported_run_ids":["r1"],"experiments":{"1":%d}}`, id)
+	if err := os.WriteFile(filepath.Join(dir, ".import-state.json"), []byte(old), 0600); err != nil {
+		t.Fatal(err)
+	}
+	imp := MLflowImporter{SourceURL: srv.URL, Store: st, ArtifactStore: newInMemArtifactStore()}
+	imp.SetCheckpointDir(dir)
+	if _, err := imp.Run(ctx); err == nil {
+		t.Fatal("silently trusted legacy checkpoint")
+	}
+	imp.AdoptLegacyCheckpoint = true
+	if _, err := imp.Run(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if len(st.metrics["r1"]) != 1 || len(st.experiments) != 1 {
+		t.Fatalf("incomplete legacy recovery: %+v", st.metrics)
 	}
 }

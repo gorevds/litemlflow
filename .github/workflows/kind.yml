@@ -92,6 +92,14 @@ jobs:
           kill "$PF" 2>/dev/null || true
           test -n "$ok" && echo "kind smoke passed"
 
+      - name: start OIDC pod with referenced client secret
+        run: |
+          kubectl create secret generic oidc-test --from-literal=client-secret=fixture
+          kubectl patch litemlflow lmf-sample --type=merge -p '{"spec":{"auth":{"mode":"oidc","oidcIssuer":"https://issuer.example","oidcClientID":"tracker","oidcRedirectURL":"https://tracker.example/api/v1/auth/oidc/callback","oidcClientSecret":{"name":"oidc-test","key":"client-secret"}}}}'
+          kubectl wait statefulset/lmf-sample --for='jsonpath={.spec.template.spec.containers[0].env[?(@.name=="LITEMLFLOW_AUTH")].value}=oidc' --timeout=90s
+          kubectl rollout status statefulset/lmf-sample --timeout=180s
+          kubectl exec lmf-sample-0 -- /litemlflow healthcheck
+
       - name: dump diagnostics on failure
         if: failure()
         run: |

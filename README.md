@@ -78,7 +78,7 @@ Open http://localhost:5000 — you're done. No Postgres. No S3. No reverse proxy
 | Install steps | **1** | 4+ | 3 (sign up) | 2 | 5+ (docker-compose) |
 | MLflow client compat | **✅ 80%+** | ✅ native | ❌ | ❌ | ❌ |
 | First-class LLM traces | **✅** | bolt-on | ✅ | ❌ | ✅ |
-| Single-file backup | **✅ `cp dir`** | dump DB + sync S3 | export | partial | dump 2 DBs |
+| Single-file backup | **✅ `litemlflow backup`** | dump DB + sync S3 | export | partial | dump 2 DBs |
 | Self-hostable | **✅** | ✅ | ❌ (OSS version limited) | ✅ | ✅ |
 | Auth out-of-the-box | **basic + OIDC** | none | account | basic | basic |
 | License | **Apache 2.0** | Apache 2.0 | proprietary | Apache 2.0 | MIT |
@@ -132,6 +132,23 @@ litemlflow import-mlflow \
   --from http://mlflow-server:5000 \
   --data ./data
 ```
+
+Use `--dry-run` to enumerate the source without opening the destination. An incomplete import exits
+with an error. Re-run with the same source URL, target directory and workspace to finish it.
+When resuming a pre-upgrade `.import-state.json`, pass `--adopt-legacy-checkpoint` once with
+its original source and workspace. The importer rechecks data for runs listed in that legacy file.
+
+To recover a filesystem or S3 deployment, restore into a fresh directory with the server stopped:
+
+```bash
+litemlflow backup --data ./data --out backup.tar.gz
+litemlflow restore --in backup.tar.gz --data ./recovered --artifact-backend fs
+```
+
+With an S3 source, set its connection variables and add `--include-s3` to backup. To restore
+objects to S3, configure the destination bucket and pass `--artifact-backend s3`. Use a fresh
+prefix with no other writers. If a transfer fails, retry with the same archive and destination.
+Identical existing objects are reused and conflicting contents stop the restore.
 
 ---
 

@@ -1703,6 +1703,10 @@ func readTagValue(ctx context.Context, q dbtx, runID, key string) (string, bool)
 func (s *SQLiteStore) GetMetricHistory(ctx context.Context, runID, key string, opt MetricHistoryOptions) ([]model.Metric, string, error) {
 	args := []any{runID, key}
 	q := `SELECT key, value, timestamp, step FROM metrics WHERE run_id = ? AND key = ?`
+	if opt.AsOf > 0 {
+		q += " AND timestamp <= ?"
+		args = append(args, opt.AsOf)
+	}
 
 	if opt.PageToken != "" {
 		ts, step, err := decodeMetricPageToken(opt.PageToken)
@@ -1769,9 +1773,9 @@ func decodeMetricPageToken(tok string) (ts, step int64, err error) {
 // GetMetricHistoryDownsampled fetches all metric points for (runID, key) and
 // reduces them to at most target points using the LTTB algorithm.
 // Returns (downsampled, totalRawCount, error).
-func (s *SQLiteStore) GetMetricHistoryDownsampled(ctx context.Context, runID, key string, target int) ([]model.Metric, int64, error) {
+func (s *SQLiteStore) GetMetricHistoryDownsampled(ctx context.Context, runID, key string, target int, asOf int64) ([]model.Metric, int64, error) {
 	// Fetch all points (no pagination; we need the full series for LTTB).
-	all, _, err := s.GetMetricHistory(ctx, runID, key, MetricHistoryOptions{})
+	all, _, err := s.GetMetricHistory(ctx, runID, key, MetricHistoryOptions{AsOf: asOf})
 	if err != nil {
 		return nil, 0, err
 	}

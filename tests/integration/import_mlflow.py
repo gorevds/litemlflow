@@ -57,16 +57,17 @@ def _start_mlflow(data_dir: Path, port: int) -> subprocess.Popen[bytes]:
         [
             "mlflow", "server",
             "--backend-store-uri", f"sqlite:///{data_dir}/mlflow.db",
-            "--default-artifact-root", str(data_dir / "artifacts"),
+            "--artifacts-destination", str(data_dir / "artifacts"),
+            "--workers", "1",
             "--host", "127.0.0.1",
             "--port", str(port),
         ],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+        cwd=data_dir,
+        stdout=subprocess.DEVNULL,
     )
     url = f"http://127.0.0.1:{port}"
     # MLflow's /api/2.0/mlflow/experiments/search is faster to check than /healthz
-    deadline = time.time() + 30
+    deadline = time.time() + 90
     while time.time() < deadline:
         try:
             r = requests.get(
@@ -78,11 +79,8 @@ def _start_mlflow(data_dir: Path, port: int) -> subprocess.Popen[bytes]:
         except requests.RequestException:
             pass
         time.sleep(0.3)
-    proc.terminate()
-    _, stderr = proc.communicate(timeout=5)
-    raise RuntimeError(
-        f"MLflow server failed to start on port {port}: {stderr.decode()[-500:]}"
-    )
+    _stop(proc)
+    raise RuntimeError(f"MLflow server failed to start on port {port}")
 
 
 def _start_litemlflow(data_dir: Path, port: int) -> subprocess.Popen[bytes]:
@@ -135,11 +133,11 @@ def _populate_mlflow(mlflow_url: str) -> list[dict[str, Any]]:
                 mlflow.log_metric("acc", 0.5 + step * 0.1 + i * 0.01, step=step)
 
         # Write a small artifact.
-        artifact_path = Path(tempfile.mktemp(suffix=".txt"))
-        artifact_path.write_text(f"artifact for run {i}")
-        mlflow.start_run(run_id=run_id)
-        mlflow.log_artifact(str(artifact_path))
-        mlflow.end_run()
+        with tempfile.TemporaryDirectory() as temp:
+            artifact_path = Path(temp) / "model.txt"
+            artifact_path.write_text(f"artifact for run {i}")
+            with mlflow.start_run(run_id=run_id):
+                mlflow.log_artifact(str(artifact_path))
 
         runs_data.append(
             {
@@ -204,9 +202,7 @@ def _verify_via_litemlflow(litemlflow_url: str, runs_data: list[dict[str, Any]])
     for expected in runs_data:
         orig_run_id = expected["run_id"]
         # The importer preserves original run IDs.
-        if orig_run_id not in found_ids:
-            print(f"[warn] run {orig_run_id} not found by original ID; skipping per-run checks")
-            continue
+        assert orig_run_id in found_ids, f"missing imported run {orig_run_id}"
 
         run = client.get_run(orig_run_id)
         assert run.info.status == "FINISHED", (
@@ -238,14 +234,10 @@ def _verify_via_litemlflow(litemlflow_url: str, runs_data: list[dict[str, Any]])
             )
         print(f"[ok] run {orig_run_id}: metric history ok ({expected['metric_keys']})")
 
-    # Check that at least one artifact was imported.
-    sample_run_id = runs_data[0]["run_id"]
-    if sample_run_id in found_ids:
-        artifacts = client.list_artifacts(sample_run_id)
-        assert len(artifacts) >= 1, (
-            f"expected at least 1 artifact on run {sample_run_id}, got {len(artifacts)}"
-        )
-        print(f"[ok] run {sample_run_id}: {len(artifacts)} artifact(s) imported")
+        with tempfile.TemporaryDirectory() as tmp:
+            downloaded = client.download_artifacts(orig_run_id, "model.txt", tmp)
+            assert Path(downloaded).read_text() == f"artifact for run {expected['params']['run_index']}"
+
 
 
 def main() -> int:

@@ -85,6 +85,7 @@ type ProjectSummary struct {
 // MetricHistoryOptions controls the get-history endpoint.
 // MaxResults=0 means return all points.
 type MetricHistoryOptions struct {
+	AsOf       int64 // Inclusive Unix millisecond cutoff; zero selects current history.
 	MaxResults int
 	PageToken  string // opaque: "timestamp:step" encoded as base64
 }
@@ -185,7 +186,7 @@ type Store interface {
 	// GetMetricHistoryDownsampled fetches the full metric history for one key
 	// and reduces it to at most target points using the LTTB algorithm.
 	// Returns (downsampled, totalRawCount, error).
-	GetMetricHistoryDownsampled(ctx context.Context, runID, key string, target int) ([]model.Metric, int64, error)
+	GetMetricHistoryDownsampled(ctx context.Context, runID, key string, target int, asOf int64) ([]model.Metric, int64, error)
 	GetParams(ctx context.Context, runID string) ([]model.Param, error)
 	GetTags(ctx context.Context, runID string) ([]model.KV, error)
 	GetLatestMetrics(ctx context.Context, runID string) ([]model.Metric, error)

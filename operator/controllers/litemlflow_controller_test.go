@@ -208,3 +208,26 @@ func envByName(envs []corev1.EnvVar) map[string]string {
 	}
 	return m
 }
+
+func TestOIDCClientConfiguration(t *testing.T) {
+	lmf := minimalLMF("oidc", "ml", "ci")
+	auth := &lmf.Spec.Auth
+	auth.Mode = "oidc"
+	auth.OIDCIssuer = "https://id.example"
+	auth.OIDCClientID = "tracker"
+	auth.OIDCRedirectURL = "https://tracker.example/callback"
+	env := envByName(DesiredStatefulSet(lmf).Spec.Template.Spec.Containers[0].Env)
+	if env["LITEMLFLOW_OIDC_CLIENT_ID"] != auth.OIDCClientID || env["LITEMLFLOW_OIDC_ISSUER"] != auth.OIDCIssuer || env["LITEMLFLOW_OIDC_REDIRECT_URL"] != auth.OIDCRedirectURL {
+		t.Fatalf("missing client settings: %v", env)
+	}
+	if _, ok := env["LITEMLFLOW_OIDC_CLIENT_SECRET"]; ok {
+		t.Fatal("public client should omit the secret")
+	}
+	auth.OIDCClientSecret = &litemlflowv1alpha1.SecretKeyRef{Name: "oidc", Key: "client-secret"}
+	for _, v := range DesiredStatefulSet(lmf).Spec.Template.Spec.Containers[0].Env {
+		if v.Name == "LITEMLFLOW_OIDC_CLIENT_SECRET" && v.ValueFrom != nil && v.ValueFrom.SecretKeyRef != nil && v.ValueFrom.SecretKeyRef.Name == "oidc" && v.ValueFrom.SecretKeyRef.Key == "client-secret" {
+			return
+		}
+	}
+	t.Fatal("missing client Secret reference")
+}

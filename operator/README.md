@@ -102,6 +102,21 @@ spec:
       memory: "256Mi"
 ```
 
+For OIDC, configure the issuer, client ID and registered redirect URL under `spec.auth`.
+Supply the Secret reference for a confidential client. Public clients use PKCE and can omit it.
+
+```yaml
+auth:
+  mode: oidc
+  oidcIssuer: https://id.example.org
+  oidcClientID: tracker
+  oidcRedirectURL: https://tracker.example.org/api/v1/auth/oidc/callback
+  oidcClientSecret:
+    name: tracker-oidc
+    key: client-secret
+```
+
+
 ```bash
 kubectl create namespace ml
 kubectl apply -f lmf-prod.yaml

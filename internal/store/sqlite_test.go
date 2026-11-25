@@ -397,7 +397,7 @@ func TestGetMetricHistoryDownsampled(t *testing.T) {
 	}
 
 	const target = 200
-	got, rawCount, err := s.GetMetricHistoryDownsampled(ctx, r.ID, "loss", target)
+	got, rawCount, err := s.GetMetricHistoryDownsampled(ctx, r.ID, "loss", target, 0)
 	if err != nil {
 		t.Fatalf("downsample: %v", err)
 	}
@@ -436,7 +436,7 @@ func TestGetMetricHistoryDownsampled_SmallSeries(t *testing.T) {
 		_ = s.LogMetric(ctx, r.ID, model.Metric{Key: "acc", Value: float64(i), Timestamp: int64(i + 1), Step: int64(i)})
 	}
 
-	got, rawCount, err := s.GetMetricHistoryDownsampled(ctx, r.ID, "acc", 200)
+	got, rawCount, err := s.GetMetricHistoryDownsampled(ctx, r.ID, "acc", 200, 0)
 	if err != nil {
 		t.Fatalf("downsample: %v", err)
 	}

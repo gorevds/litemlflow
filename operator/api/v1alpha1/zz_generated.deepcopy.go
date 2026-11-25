@@ -13,6 +13,9 @@ import (
 // same type that is provided as a pointer.
 func (in *AuthSpec) DeepCopyInto(out *AuthSpec) {
 	*out = *in
+	if in.OIDCClientSecret != nil {
+		out.OIDCClientSecret = in.OIDCClientSecret.DeepCopy()
+	}
 	out.BasicUserSecret = in.BasicUserSecret
 	out.BasicPassHashSecret = in.BasicPassHashSecret
 }
@@ -93,7 +96,7 @@ func (in *LiteMLflowList) DeepCopyObject() runtime.Object {
 func (in *LiteMLflowSpec) DeepCopyInto(out *LiteMLflowSpec) {
 	*out = *in
 	out.Storage = in.Storage
-	out.Auth = in.Auth
+	in.Auth.DeepCopyInto(&out.Auth)
 	out.S3 = in.S3
 	in.Resources.DeepCopyInto(&out.Resources)
 }

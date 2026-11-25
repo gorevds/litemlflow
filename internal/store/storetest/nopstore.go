@@ -91,7 +91,7 @@ func (NopStore) DeleteTag(context.Context, string, string) error          { retu
 func (NopStore) GetMetricHistory(context.Context, string, string, store.MetricHistoryOptions) ([]model.Metric, string, error) {
 	return nil, "", nil
 }
-func (NopStore) GetMetricHistoryDownsampled(context.Context, string, string, int) ([]model.Metric, int64, error) {
+func (NopStore) GetMetricHistoryDownsampled(context.Context, string, string, int, int64) ([]model.Metric, int64, error) {
 	return nil, 0, nil
 }
 func (NopStore) GetParams(context.Context, string) ([]model.Param, error)         { return nil, nil }

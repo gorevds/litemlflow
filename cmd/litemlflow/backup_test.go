@@ -5,6 +5,7 @@ import (
 	"compress/gzip"
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -256,5 +257,34 @@ func TestBackupOfStoppedWALDatabase(t *testing.T) {
 	var n int
 	if err := rdb.QueryRowContext(ctx, `SELECT COUNT(*) FROM t`).Scan(&n); err != nil || n != 3 {
 		t.Fatalf("restored rows = %d err=%v, want 3", n, err)
+	}
+}
+
+func TestRestoreRejectsCorruptDatabaseBeforePublication(t *testing.T) {
+	src := t.TempDir()
+	// Create a structurally valid archive containing an invalid SQLite file.
+	out := filepath.Join(t.TempDir(), "corrupt.tar.gz")
+	f, err := os.Create(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	gz := gzip.NewWriter(f)
+	tw := tar.NewWriter(gz)
+	data := []byte("not a SQLite database")
+	if err := tw.WriteHeader(&tar.Header{Name: "litemlflow.db", Mode: 0600, Size: int64(len(data))}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tw.Write(data); err != nil {
+		t.Fatal(err)
+	}
+	if err := errors.Join(tw.Close(), gz.Close(), f.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if err := runRestore([]string{"--data", src, "--in", out}); err == nil {
+		t.Fatal("accepted corrupt database")
+	}
+	entries, err := os.ReadDir(src)
+	if err != nil || len(entries) != 0 {
+		t.Fatalf("destination changed: %v, %v", entries, err)
 	}
 }

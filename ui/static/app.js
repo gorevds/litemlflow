@@ -2061,7 +2061,7 @@ mlflow.log_metric("loss", 0.42)</pre>
             </div>
           </div>
 
-          ${isTrace ? this.renderSpanWaterfall(data.spans || []) : await this.renderMetricCharts(data.id, metrics)}
+          ${isTrace ? this.renderSpanWaterfall(data.spans || []) : await this.renderMetricCharts(data.id, metrics, asOfMs)}
 
           <div class="section" id="notes-section">
             <h2>Notes</h2>
@@ -2638,13 +2638,13 @@ mlflow.log_metric("loss", 0.42)</pre>
       $("#lin-fanout").addEventListener("change", reroute);
     },
 
-    async renderMetricCharts(runID, metrics) {
+    async renderMetricCharts(runID, metrics, asOfMs) {
       if (!metrics || metrics.length === 0) return "";
       const charts = [];
       for (const m of metrics) {
         const key = m.Key || m.key;
         const hist = await fetchJSON(
-          `/api/2.0/mlflow/metrics/get-history?run_id=${runID}&metric_key=${encodeURIComponent(key)}&downsample=1000`
+          `/api/2.0/mlflow/metrics/get-history?run_id=${runID}&metric_key=${encodeURIComponent(key)}&downsample=1000${asOfMs > 0 ? "&as_of=" + asOfMs : ""}`
         );
         charts.push(simpleChart(key, hist.metrics || [], hist.downsampled_from));
       }

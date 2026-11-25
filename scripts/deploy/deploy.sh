@@ -2,7 +2,7 @@
 # scripts/deploy/deploy.sh — build and roll out a new litemlflow binary on
 # this host, rolling back automatically if /healthz does not come up.
 #
-#   sudo scripts/deploy/deploy.sh
+#   sudo scripts/deploy/deploy.sh [--binary path/to/tested/litemlflow]
 #
 # The build runs as the invoking (sudo) user so bin/ and the Go cache are not
 # root-owned. Set GO=/path/to/go if `go` is not on root's PATH.
@@ -17,12 +17,20 @@ HEALTH=http://127.0.0.1:5050/healthz
 KEEP_BACKUPS=5
 
 [ "$(id -u)" -eq 0 ] || { echo "run with sudo" >&2; exit 1; }
-cd "$(dirname "$0")/../.."
 
-BUILD_USER=${SUDO_USER:-root}
-BUILD_HOME=$(getent passwd "$BUILD_USER" | cut -d: -f6)
-GO_BIN=${GO:-$(command -v go || echo "$BUILD_HOME/sdk/go/bin/go")}
-sudo -u "$BUILD_USER" -H make build GO="$GO_BIN"
+if [[ $# -eq 2 && $1 == --binary ]]; then
+    binary=$(realpath "$2")
+elif [[ $# -eq 0 ]]; then
+    cd "$(dirname "$0")/../.."
+    BUILD_USER=${SUDO_USER:-root}
+    BUILD_HOME=$(getent passwd "$BUILD_USER" | cut -d: -f6)
+    GO_BIN=${GO:-$(command -v go || echo "$BUILD_HOME/sdk/go/bin/go")}
+    sudo -u "$BUILD_USER" -H make build GO="$GO_BIN"
+    binary=bin/litemlflow
+else
+    echo "usage: $0 [--binary path]" >&2
+    exit 2
+fi
 
 healthy() {
     for _ in $(seq 1 30); do
@@ -33,7 +41,7 @@ healthy() {
 }
 
 # Stage next to the target (same filesystem) so the final mv is atomic.
-install -o root -g root -m 0755 bin/litemlflow "$DEST.new"
+install -o root -g root -m 0755 "$binary" "$DEST.new"
 "$DEST.new" version
 
 BACKUP=

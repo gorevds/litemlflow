@@ -57,6 +57,10 @@ type AuthSpec struct {
 	// OIDCIssuer is the OIDC issuer URL (used when mode="oidc").
 	OIDCIssuer string `json:"oidcIssuer,omitempty"`
 
+	OIDCClientID     string        `json:"oidcClientID,omitempty"`
+	OIDCRedirectURL  string        `json:"oidcRedirectURL,omitempty"`
+	OIDCClientSecret *SecretKeyRef `json:"oidcClientSecret,omitempty"`
+
 	// BasicUserSecret references the Secret key holding the basic-auth username.
 	BasicUserSecret SecretKeyRef `json:"basicUserSecret,omitempty"`
 

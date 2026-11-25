@@ -344,10 +344,11 @@ func runBackup(args []string) error {
 	if target == "" {
 		target = fmt.Sprintf("litemlflow-backup-%d.tar.gz", nowTS())
 	}
-	f, err := os.Create(target)
+	f, err := os.CreateTemp(filepath.Dir(target), ".litemlflow-backup-*")
 	if err != nil {
 		return err
 	}
+	defer os.Remove(f.Name())
 	// The tar and gzip trailers are only written on Close, so their errors
 	// (e.g. disk full while flushing) must be surfaced: a deferred, ignored
 	// Close reported "backup written" for a truncated, unrestorable archive.
@@ -360,32 +361,35 @@ func runBackup(args []string) error {
 			return nil
 		}
 		closed = true
-		return errors.Join(tw.Close(), gz.Close(), f.Close())
+		return errors.Join(tw.Close(), gz.Close(), f.Sync(), f.Close())
 	}
 	defer func() { _ = closeAll() }()
 
-	dbSkip, err := writeDBSnapshotToTar(tw, cfg.DataDir, cfg.DBPath)
+	tmpDir, err := os.MkdirTemp("", "litemlflow-backup-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(tmpDir)
+	snap := filepath.Join(tmpDir, "snapshot.db")
+
+	dbSkip, err := writeDBSnapshotToTar(tw, cfg.DataDir, cfg.DBPath, snap)
 	if err != nil {
 		return fmt.Errorf("backup: snapshot database: %w", err)
 	}
-	if err := writeDirToTar(tw, cfg.DataDir, append(dbSkip, target)...); err != nil {
+	skip := append(dbSkip, target, f.Name(), tmpDir)
+	if cfg.ArtifactBackend == "s3" {
+		skip = append(skip, cfg.ArtifactsDir)
+	}
+	if err := writeDirToTar(tw, cfg.DataDir, skip...); err != nil {
 		return err
 	}
 
 	if cfg.ArtifactBackend == "s3" && *includeS3 {
-		// Stream every artifact under every active run into the tar. We
-		// enumerate runs from the SQLite DB and use the existing
-		// artifact.Store.List(runID, dir) API rather than a backend-walker
-		// — both FilesystemStore and S3Store reject runID=="" with
-		// ErrInvalidPath, so a "list-everything" sentinel doesn't exist.
-		s3Store, err := artifact.NewS3Store(artifact.S3Config{
-			Endpoint: cfg.S3Endpoint, Bucket: cfg.S3Bucket, Region: cfg.S3Region,
-			AccessKey: cfg.S3AccessKey, SecretKey: cfg.S3SecretKey, Prefix: cfg.S3Prefix,
-		})
+		s3Store, err := openArchiveS3(cfg)
 		if err != nil {
 			return fmt.Errorf("backup: open s3 store: %w", err)
 		}
-		st, err := store.OpenSQLite(context.Background(), cfg.DBPath, cfg.DataDir)
+		st, err := sql.Open("sqlite", "file:"+snap+"?mode=ro")
 		if err != nil {
 			return fmt.Errorf("backup: open store for run enumeration: %w", err)
 		}
@@ -400,6 +404,9 @@ func runBackup(args []string) error {
 	if err := closeAll(); err != nil {
 		return fmt.Errorf("finalize backup %s: %w", target, err)
 	}
+	if err := os.Rename(f.Name(), target); err != nil {
+		return err
+	}
 	fmt.Println("backup written to", target)
 	if cfg.ArtifactBackend == "s3" && *includeOnlyDB {
 		fmt.Println("WARNING: artifacts in S3 are NOT in this tar; snapshot the bucket separately to avoid restore-time link rot.")
@@ -412,20 +419,13 @@ func runBackup(args []string) error {
 // name (or its base name when dbPath lies outside dataDir). It returns the
 // live DB file paths (db, -wal, -shm, -journal) that the directory walk must
 // skip. A missing DB is not an error: there is nothing to snapshot.
-func writeDBSnapshotToTar(tw *tar.Writer, dataDir, dbPath string) ([]string, error) {
+func writeDBSnapshotToTar(tw *tar.Writer, dataDir, dbPath, snap string) ([]string, error) {
 	skip := []string{dbPath, dbPath + "-wal", dbPath + "-shm", dbPath + "-journal"}
 	if _, err := os.Stat(dbPath); errors.Is(err, os.ErrNotExist) {
 		return skip, nil
 	} else if err != nil {
 		return nil, err
 	}
-	tmpDir, err := os.MkdirTemp("", "litemlflow-backup-*")
-	if err != nil {
-		return nil, err
-	}
-	defer os.RemoveAll(tmpDir)
-	snap := filepath.Join(tmpDir, "snapshot.db")
-
 	// mode=ro: this connection never writes the live DB (VACUUM INTO only
 	// writes the target file). In WAL mode the snapshot read runs
 	// concurrently with the server's writer and sees the last commit.
@@ -525,14 +525,14 @@ func writeDirToTar(tw *tar.Writer, root string, skip ...string) error {
 	})
 }
 
-// streamS3IntoTar walks every artifact under every active run via the
+// streamS3IntoTar walks every artifact under every run via the
 // artifact.Store interface (which requires a non-empty runID), copying each
 // object into "s3-artifacts/<runID>/<relPath>". Returns total file count
 // and bytes streamed.
-func streamS3IntoTar(tw *tar.Writer, art artifact.Store, st *store.SQLiteStore) (int, int64, error) {
-	// Enumerate active run IDs.
-	rows, err := st.DB().QueryContext(context.Background(),
-		`SELECT id FROM runs WHERE lifecycle_stage = 'active' ORDER BY id`)
+func streamS3IntoTar(tw *tar.Writer, art artifact.Store, st *sql.DB) (int, int64, error) {
+	// Enumerate the runs present in the archived snapshot.
+	rows, err := st.QueryContext(context.Background(),
+		`SELECT id FROM runs ORDER BY id`)
 	if err != nil {
 		return 0, 0, fmt.Errorf("enumerate runs: %w", err)
 	}
@@ -608,6 +608,7 @@ func streamS3IntoTar(tw *tar.Writer, art artifact.Store, st *store.SQLiteStore) 
 func runRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ContinueOnError)
 	dataDir := fs.String("data", "", "data directory")
+	backend := fs.String("artifact-backend", "", "restore artifacts to fs or s3 (default: configured backend)")
 	in := fs.String("in", "", "input backup file (.tar.gz)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -615,16 +616,29 @@ func runRestore(args []string) error {
 	if *in == "" {
 		return errors.New("--in is required")
 	}
-	cfg, err := config.FromEnv(config.Config{DataDir: *dataDir})
+	cfg, err := config.FromEnv(config.Config{DataDir: *dataDir, ArtifactBackend: *backend})
 	if err != nil {
 		return err
 	}
-	if entries, _ := os.ReadDir(cfg.DataDir); len(entries) > 0 {
-		return errors.New("data directory is not empty; restore into a fresh directory")
-	}
-	if err := os.MkdirAll(cfg.DataDir, 0o750); err != nil {
+	dest, err := filepath.Abs(cfg.DataDir)
+	if err != nil {
 		return err
 	}
+	entries, err := os.ReadDir(dest)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if len(entries) > 0 {
+		return errors.New("data directory is not empty; restore into a fresh directory")
+	}
+	if err := os.MkdirAll(filepath.Dir(dest), 0750); err != nil {
+		return err
+	}
+	stage, err := os.MkdirTemp(filepath.Dir(dest), ".litemlflow-restore-*")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(stage)
 	f, err := os.Open(*in)
 	if err != nil {
 		return err
@@ -642,11 +656,11 @@ func runRestore(args []string) error {
 	// via LITEMLFLOW_RESTORE_MAX_GIB.
 	maxGiB := int64(200)
 	if v := os.Getenv("LITEMLFLOW_RESTORE_MAX_GIB"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 && n < 1<<33 {
 			maxGiB = n
 		}
 	}
-	limited := io.LimitReader(gz, maxGiB<<30)
+	limited := &io.LimitedReader{R: gz, N: (maxGiB << 30) + 1}
 	tr := tar.NewReader(limited)
 	for {
 		hdr, err := tr.Next()
@@ -661,7 +675,11 @@ func runRestore(args []string) error {
 		if strings.HasPrefix(clean, "..") || strings.HasPrefix(clean, string(os.PathSeparator)) {
 			return fmt.Errorf("unsafe path in archive: %q", hdr.Name)
 		}
-		dst := filepath.Join(cfg.DataDir, clean)
+		// Older S3 archives stored objects under a separate top-level directory.
+		if clean == "s3-artifacts" || strings.HasPrefix(clean, "s3-artifacts"+string(os.PathSeparator)) {
+			clean = "artifacts" + strings.TrimPrefix(clean, "s3-artifacts")
+		}
+		dst := filepath.Join(stage, clean)
 		switch hdr.Typeflag {
 		case tar.TypeDir:
 			if err := os.MkdirAll(dst, 0o750); err != nil {
@@ -675,7 +693,7 @@ func runRestore(args []string) error {
 			// other dangerous bits even if the archive specifies them.
 			// Keep only owner+group bits.
 			mode := os.FileMode(hdr.Mode) & 0o640
-			out, err := os.OpenFile(dst, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+			out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 			if err != nil {
 				return err
 			}
@@ -688,7 +706,26 @@ func runRestore(args []string) error {
 			}
 		}
 	}
-	fmt.Println("restored to", cfg.DataDir)
+	// tar EOF precedes the gzip checksum. Read through the trailer before publication.
+	if _, err := io.Copy(io.Discard, limited); err != nil {
+		return err
+	}
+	if limited.N == 0 {
+		return errors.New("archive exceeds restore size limit")
+	}
+	if err := verifyRestoredDB(filepath.Join(stage, "litemlflow.db")); err != nil {
+		return err
+	}
+	if cfg.ArtifactBackend == "s3" {
+		if err := restoreBucket(cfg, filepath.Join(stage, "artifacts")); err != nil {
+			return err
+		}
+	}
+	// POSIX rename replaces an empty directory atomically and rejects a non-empty destination.
+	if err := syscall.Rename(stage, dest); err != nil {
+		return fmt.Errorf("publish restored directory: %w", err)
+	}
+	fmt.Println("restored to", dest)
 	return nil
 }
 
@@ -701,6 +738,7 @@ func runImportMLflow(args []string) error {
 	dataDir := fs.String("data", "", "target LiteMLflow data directory (required)")
 	workspace := fs.String("workspace", "default", "workspace to import into")
 	includeDeleted := fs.Bool("include-deleted", false, "also import lifecycle_stage='deleted' rows")
+	adopt := fs.Bool("adopt-legacy-checkpoint", false, "bind an old checkpoint to its original source and workspace and recheck its runs")
 	dryRun := fs.Bool("dry-run", false, "enumerate but do not write")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -712,6 +750,26 @@ func runImportMLflow(args []string) error {
 		return errors.New("--data is required")
 	}
 
+	filter := migrator.FilterActive
+	if *includeDeleted {
+		filter = migrator.FilterAll
+	}
+
+	imp := &migrator.MLflowImporter{
+		SourceURL:             *from,
+		AdoptLegacyCheckpoint: *adopt,
+		Workspace:             *workspace,
+		DryRun:                *dryRun,
+		Include:               filter,
+		HTTP:                  &http.Client{Timeout: 120 * time.Second},
+		OnProgress: func(stage string, n int) {
+			fmt.Printf("[import] %s: %d entities processed\n", stage, n)
+		},
+	}
+	if *dryRun {
+		_, err := imp.Run(context.Background())
+		return err
+	}
 	// Initialise the target data directory and SQLite store.
 	if err := os.MkdirAll(*dataDir, 0o750); err != nil {
 		return fmt.Errorf("create data dir: %w", err)
@@ -720,6 +778,21 @@ func runImportMLflow(args []string) error {
 	artifactsDir := filepath.Join(*dataDir, "artifacts")
 
 	ctx := context.Background()
+	// Serialize CLI imports across processes. SQLite releases the lock if the importer exits.
+	lock, err := sql.Open("sqlite", filepath.Join(*dataDir, ".import-lock.db"))
+	if err != nil {
+		return err
+	}
+	defer lock.Close()
+	conn, err := lock.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if _, err = conn.ExecContext(ctx, "BEGIN IMMEDIATE"); err != nil {
+		return fmt.Errorf("lock import directory: %w", err)
+	}
+	defer conn.ExecContext(ctx, "ROLLBACK")
 	st, err := store.OpenSQLite(ctx, dbPath, *dataDir)
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
@@ -736,23 +809,8 @@ func runImportMLflow(args []string) error {
 		return fmt.Errorf("open artifact store: %w", err)
 	}
 
-	filter := migrator.FilterActive
-	if *includeDeleted {
-		filter = migrator.FilterAll
-	}
-
-	imp := &migrator.MLflowImporter{
-		SourceURL:     *from,
-		Workspace:     *workspace,
-		DryRun:        *dryRun,
-		Include:       filter,
-		HTTP:          &http.Client{Timeout: 120 * time.Second},
-		Store:         st,
-		ArtifactStore: artStore,
-		OnProgress: func(stage string, n int) {
-			fmt.Printf("[import] %s: %d entities processed\n", stage, n)
-		},
-	}
+	imp.Store = st
+	imp.ArtifactStore = artStore
 	imp.SetCheckpointDir(*dataDir)
 
 	if _, err := imp.Run(ctx); err != nil {

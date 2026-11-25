@@ -8,6 +8,7 @@ package migrator
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -45,9 +46,7 @@ type Stats struct {
 	Params      int
 	Tags        int
 	Artifacts   int
-	// Skipped counts runs the importer chose not to (re-)import: either
-	// they were already present in the target store (idempotent re-run) or
-	// the import of that single run failed and we logged-and-continued.
+	// Skipped counts incomplete runs. Run returns an error if any were skipped.
 	Skipped int
 	Elapsed time.Duration
 }
@@ -74,7 +73,9 @@ type MLflowImporter struct {
 	OnProgress func(stage string, n int)
 
 	// checkpointPath is populated from the data-dir argument to Run.
-	checkpointPath string
+	checkpointPath        string
+	legacyPath            string
+	AdoptLegacyCheckpoint bool
 	// imported is the set of run IDs already written (loaded from checkpoint).
 	imported map[string]bool
 	// importedExps maps source experiment ID → local experiment ID for
@@ -82,7 +83,7 @@ type MLflowImporter struct {
 	importedExps map[string]int64
 }
 
-// checkpoint is persisted to <data>/.import-state.json.
+// Each source and target workspace has an independent checkpoint.
 type checkpoint struct {
 	ImportedRunIDs []string `json:"imported_run_ids"`
 	// Experiments maps source experiment ID → local experiment ID so a
@@ -153,34 +154,28 @@ func (m *MLflowImporter) Run(ctx context.Context) (Stats, error) {
 			return stats, fmt.Errorf("import experiment %q: %w", exp.Name, err)
 		}
 		stats.Experiments++
-		if !m.DryRun && m.importedExps[exp.ExperimentID] != localExpID {
-			m.importedExps[exp.ExperimentID] = localExpID
-			if err := m.saveCheckpoint(); err != nil {
-				fmt.Fprintf(os.Stderr, "[import] warning: checkpoint save failed: %v\n", err)
+		if !m.DryRun {
+			if m.importedExps[exp.ExperimentID] != localExpID {
+				m.importedExps[exp.ExperimentID] = localExpID
+				if err := m.saveCheckpoint(); err != nil {
+					return stats, err
+				}
+			}
+			for _, tag := range exp.Tags {
+				if err := m.Store.SetExperimentTag(ctx, localExpID, tag.Key, tag.Value); err != nil {
+					return stats, fmt.Errorf("experiment %s tag %s: %w", exp.ExperimentID, tag.Key, err)
+				}
 			}
 		}
-
 		for _, run := range runs {
 			if m.imported[run.Info.RunID] {
-				// Already imported in a previous run; count toward stats but skip work.
-				stats.Runs++
-				continue
-			}
-			// Per-run idempotency: a parallel-running second importer might
-			// race the checkpoint file and double-import. Defend by checking
-			// the target store directly. ErrNotFound (= not yet imported) is
-			// the only path that proceeds; any other error from the lookup is
-			// surfaced.
-			if !m.DryRun {
-				if _, err := m.Store.GetRun(ctx, run.Info.RunID); err == nil {
-					// Already in target store — treat as imported, advance.
+				existing, err := m.Store.GetRun(ctx, run.Info.RunID)
+				if err == nil && existing.ExperimentID == localExpID {
 					stats.Runs++
-					m.imported[run.Info.RunID] = true
 					continue
-				} else if !errors.Is(err, store.ErrNotFound) {
-					fmt.Fprintf(os.Stderr, "[import] warn: lookup run %s: %v (skipping)\n", run.Info.RunID, err)
-					stats.Skipped++
-					continue
+				}
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					return stats, err
 				}
 			}
 			rs, err := m.importRun(ctx, localExpID, run)
@@ -201,8 +196,7 @@ func (m *MLflowImporter) Run(ctx context.Context) (Stats, error) {
 			if !m.DryRun {
 				m.imported[run.Info.RunID] = true
 				if err := m.saveCheckpoint(); err != nil {
-					// Non-fatal: checkpoint is best-effort.
-					fmt.Fprintf(os.Stderr, "[import] warning: checkpoint save failed: %v\n", err)
+					return stats, err
 				}
 			}
 
@@ -218,6 +212,9 @@ func (m *MLflowImporter) Run(ctx context.Context) (Stats, error) {
 	}
 
 	stats.Elapsed = time.Since(start)
+	if stats.Skipped > 0 {
+		return stats, fmt.Errorf("%d runs incomplete; retry the import to resume", stats.Skipped)
+	}
 	fmt.Printf("[import] complete: %d experiments, %d runs, %d metrics, %d params, %d tags, %d artifacts in %.1fs\n",
 		stats.Experiments, stats.Runs, stats.Metrics, stats.Params, stats.Tags, stats.Artifacts,
 		stats.Elapsed.Seconds())
@@ -228,7 +225,13 @@ func (m *MLflowImporter) Run(ctx context.Context) (Stats, error) {
 // SetCheckpointDir configures the directory where the checkpoint file is stored.
 // Must be called before Run when a data directory is available.
 func (m *MLflowImporter) SetCheckpointDir(dataDir string) {
-	m.checkpointPath = filepath.Join(dataDir, ".import-state.json")
+	ws := m.Workspace
+	if ws == "" {
+		ws = "default"
+	}
+	scope := sha256.Sum256([]byte(strings.TrimRight(m.SourceURL, "/") + "\x00" + ws))
+	m.checkpointPath = filepath.Join(dataDir, fmt.Sprintf(".import-state-%x.json", scope))
+	m.legacyPath = filepath.Join(dataDir, ".import-state.json")
 }
 
 // --- MLflow JSON shapes ---
@@ -397,83 +400,62 @@ func (m *MLflowImporter) getMetricHistory(ctx context.Context, runID, key string
 }
 
 func (m *MLflowImporter) listArtifacts(ctx context.Context, runID, path string) ([]mlflowArtifact, error) {
-	u := fmt.Sprintf("/api/2.0/mlflow/artifacts/list?run_id=%s", url.QueryEscape(runID))
+	query := url.Values{"run_id": {runID}}
 	if path != "" {
-		u += "&path=" + url.QueryEscape(path)
-	}
-	resp, err := m.get(ctx, u)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	var body struct {
-		Files []mlflowArtifact `json:"files"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&body); err != nil {
-		return nil, fmt.Errorf("decode artifact list: %w", err)
-	}
-	return body.Files, nil
-}
-
-// listArtifactsRecursive returns all leaf files under the run's artifact root.
-func (m *MLflowImporter) listArtifactsRecursive(ctx context.Context, runID string) ([]mlflowArtifact, error) {
-	entries, err := m.listArtifacts(ctx, runID, "")
-	if err != nil {
-		return nil, err
+		query.Set("path", path)
 	}
 	var files []mlflowArtifact
-	for _, e := range entries {
-		if e.IsDir {
-			sub, err := m.listArtifactsRecursive2(ctx, runID, e.Path)
-			if err != nil {
-				return nil, err
-			}
-			files = append(files, sub...)
-		} else {
-			files = append(files, e)
+	for {
+		var page struct {
+			Files []mlflowArtifact `json:"files"`
+			Next  string           `json:"next_page_token"`
 		}
+		if err := m.getJSON(ctx, "/api/2.0/mlflow/artifacts/list?"+query.Encode(), &page); err != nil {
+			return nil, err
+		}
+		files = append(files, page.Files...)
+		if page.Next == "" {
+			return files, nil
+		}
+		query.Set("page_token", page.Next)
 	}
-	return files, nil
 }
 
-func (m *MLflowImporter) listArtifactsRecursive2(ctx context.Context, runID, dir string) ([]mlflowArtifact, error) {
+// listArtifactsRecursive returns leaf paths relative to the run's artifact root.
+func (m *MLflowImporter) listArtifactsRecursive(ctx context.Context, runID, dir string) ([]mlflowArtifact, error) {
 	entries, err := m.listArtifacts(ctx, runID, dir)
 	if err != nil {
 		return nil, err
 	}
 	var files []mlflowArtifact
-	for _, e := range entries {
-		if e.IsDir {
-			sub, err := m.listArtifactsRecursive2(ctx, runID, e.Path)
-			if err != nil {
-				return nil, err
-			}
-			files = append(files, sub...)
-		} else {
-			files = append(files, e)
+	for _, entry := range entries {
+		if !entry.IsDir {
+			files = append(files, entry)
+			continue
 		}
+		children, err := m.listArtifactsRecursive(ctx, runID, entry.Path)
+		if err != nil {
+			return nil, err
+		}
+		files = append(files, children...)
 	}
 	return files, nil
 }
 
-func (m *MLflowImporter) downloadArtifact(ctx context.Context, runID, path string) (io.ReadCloser, error) {
-	// MLflow 2.x: GET /api/2.0/mlflow-artifacts/artifacts/<run_id>/<path>
-	// Escape each segment: artifact names may contain spaces, '?', '#' or
-	// '%', which would otherwise truncate or corrupt the request path.
-	segs := strings.Split(path, "/")
-	for i, seg := range segs {
-		segs[i] = url.PathEscape(seg)
+// Resolve local or remote MLflow artifact roots on the tracking server. LiteMLflow
+// and older sources without an artifact URI use the run-ID proxy layout.
+func (m *MLflowImporter) downloadArtifact(ctx context.Context, info mlflowRunInfo, path string) (io.ReadCloser, error) {
+	endpoint := "/get-artifact?" + url.Values{"run_id": {info.RunID}, "path": {path}}.Encode()
+	if info.ArtifactURI == "" || info.ArtifactURI == "mlflow-artifacts:/"+info.RunID {
+		segments := strings.Split(path, "/")
+		for i, segment := range segments {
+			segments[i] = url.PathEscape(segment)
+		}
+		endpoint = "/api/2.0/mlflow-artifacts/artifacts/" + url.PathEscape(info.RunID) + "/" + strings.Join(segments, "/")
 	}
-	u := fmt.Sprintf("/api/2.0/mlflow-artifacts/artifacts/%s/%s",
-		url.PathEscape(runID), strings.Join(segs, "/"))
-	resp, err := m.get(ctx, u)
+	resp, err := m.get(ctx, endpoint)
 	if err != nil {
 		return nil, err
-	}
-	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		resp.Body.Close()
-		return nil, fmt.Errorf("download artifact %s: status %d: %s", path, resp.StatusCode, body)
 	}
 	return resp.Body, nil
 }
@@ -489,7 +471,10 @@ func (m *MLflowImporter) importExperiment(ctx context.Context, exp mlflowExperim
 		return 0, nil
 	}
 	if id, ok := m.importedExps[exp.ExperimentID]; ok {
-		if _, err := m.Store.GetExperiment(ctx, id); err == nil {
+		if existing, err := m.Store.GetExperiment(ctx, id); err == nil {
+			if existing.WorkspaceID != m.Workspace {
+				return 0, fmt.Errorf("experiment %d belongs to another workspace", id)
+			}
 			return id, nil
 		} else if !errors.Is(err, store.ErrNotFound) {
 			return 0, err
@@ -521,13 +506,6 @@ func (m *MLflowImporter) importExperiment(ctx context.Context, exp mlflowExperim
 	}
 	if err != nil {
 		return 0, err
-	}
-
-	// Import experiment tags.
-	for _, tag := range exp.Tags {
-		if tagErr := m.Store.SetExperimentTag(ctx, id, tag.Key, tag.Value); tagErr != nil {
-			fmt.Fprintf(os.Stderr, "[import] warning: experiment tag %q: %v\n", tag.Key, tagErr)
-		}
 	}
 
 	return id, nil
@@ -570,28 +548,33 @@ func (m *MLflowImporter) importRun(ctx context.Context, localExpID int64, run ml
 		r.EndTime = &et
 	}
 
-	if err := m.Store.CreateRun(ctx, r); err != nil && !errors.Is(err, store.ErrAlreadyExists) {
-		return stats, fmt.Errorf("create run: %w", err)
+	if err := m.Store.CreateRun(ctx, r); err != nil {
+		if !errors.Is(err, store.ErrAlreadyExists) {
+			return stats, fmt.Errorf("create run: %w", err)
+		}
+		previous, err := m.Store.GetRun(ctx, info.RunID)
+		if err != nil {
+			return stats, err
+		}
+		if previous.ExperimentID != localExpID {
+			return stats, fmt.Errorf("run %s already belongs to experiment %d", info.RunID, previous.ExperimentID)
+		}
 	}
 
 	// Params.
 	for _, p := range run.Data.Params {
 		if err := m.Store.LogParam(ctx, info.RunID, model.Param{Key: p.Key, Value: p.Value}); err != nil {
-			if !errors.Is(err, store.ErrAlreadyExists) {
-				fmt.Fprintf(os.Stderr, "[import] warning: param %q on run %s: %v\n", p.Key, info.RunID, err)
-			}
-		} else {
-			stats.Params++
+			return stats, fmt.Errorf("param %q: %w", p.Key, err)
 		}
+		stats.Params++
 	}
 
 	// Tags.
 	for _, t := range run.Data.Tags {
 		if err := m.Store.SetTag(ctx, info.RunID, model.KV{Key: t.Key, Value: t.Value}); err != nil {
-			fmt.Fprintf(os.Stderr, "[import] warning: tag %q on run %s: %v\n", t.Key, info.RunID, err)
-		} else {
-			stats.Tags++
+			return stats, fmt.Errorf("tag %q on run %s: %w", t.Key, info.RunID, err)
 		}
+		stats.Tags++
 	}
 
 	// Metric history — fetch full history for each key.
@@ -599,8 +582,7 @@ func (m *MLflowImporter) importRun(ctx context.Context, localExpID int64, run ml
 	for _, key := range metricKeys {
 		history, err := m.getMetricHistory(ctx, info.RunID, key)
 		if err != nil {
-			fmt.Fprintf(os.Stderr, "[import] warning: metric history %q on run %s: %v\n", key, info.RunID, err)
-			continue
+			return stats, fmt.Errorf("metric history %q on run %s: %w", key, info.RunID, err)
 		}
 		batch := make([]model.Metric, 0, len(history))
 		for _, h := range history {
@@ -612,44 +594,41 @@ func (m *MLflowImporter) importRun(ctx context.Context, localExpID int64, run ml
 			})
 		}
 		if err := m.Store.LogMetrics(ctx, info.RunID, batch); err != nil {
-			fmt.Fprintf(os.Stderr, "[import] warning: log metrics %q on run %s: %v\n", key, info.RunID, err)
-		} else {
-			stats.Metrics += len(batch)
+			return stats, fmt.Errorf("log metrics %q on run %s: %w", key, info.RunID, err)
 		}
+		stats.Metrics += len(batch)
 	}
 
 	// Artifacts.
-	artFiles, err := m.listArtifactsRecursive(ctx, info.RunID)
+	artFiles, err := m.listArtifactsRecursive(ctx, info.RunID, "")
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "[import] warning: list artifacts for run %s: %v\n", info.RunID, err)
-	} else {
-		for _, af := range artFiles {
-			if err := m.importArtifact(ctx, info.RunID, af.Path); err != nil {
-				fmt.Fprintf(os.Stderr, "[import] warning: artifact %q on run %s: %v\n", af.Path, info.RunID, err)
-			} else {
-				stats.Artifacts++
-			}
+		return stats, fmt.Errorf("list artifacts for run %s: %w", info.RunID, err)
+	}
+	for _, af := range artFiles {
+		if err := m.importArtifact(ctx, info, af.Path); err != nil {
+			return stats, fmt.Errorf("artifact %q on run %s: %w", af.Path, info.RunID, err)
 		}
+		stats.Artifacts++
 	}
 
 	// Update run status / end_time now that all data is written.
-	if err := m.Store.UpdateRun(ctx, info.RunID, &status, r.EndTime, nil); err != nil && !errors.Is(err, store.ErrNotFound) {
-		fmt.Fprintf(os.Stderr, "[import] warning: update run %s: %v\n", info.RunID, err)
+	if err := m.Store.UpdateRun(ctx, info.RunID, &status, r.EndTime, nil); err != nil {
+		return stats, fmt.Errorf("update run %s: %w", info.RunID, err)
 	}
 
 	return stats, nil
 }
 
-func (m *MLflowImporter) importArtifact(ctx context.Context, runID, path string) error {
+func (m *MLflowImporter) importArtifact(ctx context.Context, info mlflowRunInfo, path string) error {
 	if m.ArtifactStore == nil {
-		return nil
+		return errors.New("missing target artifact store")
 	}
-	rc, err := m.downloadArtifact(ctx, runID, path)
+	rc, err := m.downloadArtifact(ctx, info, path)
 	if err != nil {
 		return err
 	}
 	defer rc.Close()
-	return m.ArtifactStore.Upload(runID, path, rc, 0)
+	return m.ArtifactStore.Upload(info.RunID, path, rc, 0)
 }
 
 // --- checkpoint helpers ---
@@ -657,22 +636,43 @@ func (m *MLflowImporter) importArtifact(ctx context.Context, runID, path string)
 func (m *MLflowImporter) loadCheckpoint() error {
 	m.imported = make(map[string]bool)
 	m.importedExps = make(map[string]int64)
-	if m.checkpointPath == "" {
+	if m.checkpointPath == "" || m.DryRun {
 		return nil
 	}
 	data, err := os.ReadFile(m.checkpointPath)
+	legacy := false
 	if errors.Is(err, os.ErrNotExist) {
-		return nil
+		// Claim the legacy file atomically. A crash before the first scoped checkpoint
+		// can resume from the claimed file without binding it to a second source.
+		claimed := m.checkpointPath + ".legacy"
+		data, err = os.ReadFile(claimed)
+		if errors.Is(err, os.ErrNotExist) {
+			if _, err = os.Stat(m.legacyPath); errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if !m.AdoptLegacyCheckpoint {
+				return errors.New("unscoped legacy checkpoint: resume with --adopt-legacy-checkpoint only for its original source and workspace")
+			}
+			if err = os.Rename(m.legacyPath, claimed); err != nil {
+				return err
+			}
+			data, err = os.ReadFile(claimed)
+		}
+		legacy = true
 	}
 	if err != nil {
 		return err
 	}
 	var cp checkpoint
-	if err := json.Unmarshal(data, &cp); err != nil {
-		// Corrupt checkpoint — start fresh.
-		fmt.Fprintf(os.Stderr, "[import] warning: checkpoint corrupt, starting fresh: %v\n", err)
-		return nil
+	if err = json.Unmarshal(data, &cp); err != nil {
+		return fmt.Errorf("invalid import checkpoint: %w", err)
 	}
+	if legacy {
+		cp.ImportedRunIDs = nil
+	} // Earlier versions marked partial runs complete.
 	for _, id := range cp.ImportedRunIDs {
 		m.imported[id] = true
 	}

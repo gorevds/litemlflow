@@ -344,6 +344,13 @@ func (s *inMemStore) SetExperimentTag(_ context.Context, id int64, key, value st
 	return nil
 }
 
+func (s *inMemStore) GetRun(_ context.Context, id string) (*model.Run, error) {
+	if r := s.runs[id]; r != nil {
+		return r, nil
+	}
+	return nil, store.ErrNotFound
+}
+
 func (s *inMemStore) CreateRun(_ context.Context, r *model.Run) error {
 	if _, ok := s.runs[r.ID]; ok {
 		return store.ErrAlreadyExists

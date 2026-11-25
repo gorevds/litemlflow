@@ -179,27 +179,33 @@ func TestTimeTravelMetricHistoryAsOf(t *testing.T) {
 	// as_of=2000 should include points at ts=1000 and ts=2000, exclude ts=3000.
 	url := fmt.Sprintf("%s/api/2.0/mlflow/metrics/get-history?run_id=%s&metric_key=loss&as_of=2000",
 		ts.URL, runID)
-	resp, err := http.Get(url)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer resp.Body.Close()
-	raw, _ := io.ReadAll(resp.Body)
-	var got struct {
-		Metrics []struct {
-			Timestamp int64   `json:"timestamp"`
-			Value     float64 `json:"value"`
-		} `json:"metrics"`
-	}
-	if err := json.Unmarshal(raw, &got); err != nil {
-		t.Fatalf("decode: %v body=%s", err, raw)
-	}
-	if len(got.Metrics) != 2 {
-		t.Errorf("as_of=2000: want 2 points, got %d (%s)", len(got.Metrics), raw)
-	}
-	for _, m := range got.Metrics {
-		if m.Timestamp > 2000 {
-			t.Errorf("metric leaked past as_of cutoff: ts=%d", m.Timestamp)
+	for _, extra := range []string{"", "&downsample=200", "&max_results=2"} {
+		resp, err := http.Get(url + extra)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		raw, _ := io.ReadAll(resp.Body)
+		var got struct {
+			NextPageToken string `json:"next_page_token"`
+			Metrics       []struct {
+				Timestamp int64   `json:"timestamp"`
+				Value     float64 `json:"value"`
+			} `json:"metrics"`
+		}
+		if err := json.Unmarshal(raw, &got); err != nil {
+			t.Fatalf("decode: %v body=%s", err, raw)
+		}
+		if got.NextPageToken != "" {
+			t.Errorf("unexpected next page %s", got.NextPageToken)
+		}
+		if len(got.Metrics) != 2 {
+			t.Errorf("as_of=2000: want 2 points, got %d (%s)", len(got.Metrics), raw)
+		}
+		for _, m := range got.Metrics {
+			if m.Timestamp > 2000 {
+				t.Errorf("metric leaked past as_of cutoff: ts=%d", m.Timestamp)
+			}
 		}
 	}
 }

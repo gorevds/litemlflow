@@ -75,6 +75,20 @@ spec:
                       default: none
                     oidcIssuer:
                       type: string
+                    oidcClientID:
+                      type: string
+                    oidcRedirectURL:
+                      type: string
+                    oidcClientSecret:
+                      type: object
+                      required: [name, key]
+                      properties:
+                        name:
+                          type: string
+                          minLength: 1
+                        key:
+                          type: string
+                          minLength: 1
                     basicUserSecret:
                       type: object
                       properties:

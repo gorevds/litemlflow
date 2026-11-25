@@ -278,6 +278,22 @@ func DesiredStatefulSet(lmf *litemlflowv1alpha1.LiteMLflow) *appsv1.StatefulSet 
 		{Name: "LITEMLFLOW_AUTH", Value: lmf.Spec.Auth.Mode},
 	}
 
+	if auth := lmf.Spec.Auth; auth.Mode == "oidc" {
+		envVars = append(envVars,
+			corev1.EnvVar{Name: "LITEMLFLOW_OIDC_ISSUER", Value: auth.OIDCIssuer},
+			corev1.EnvVar{Name: "LITEMLFLOW_OIDC_CLIENT_ID", Value: auth.OIDCClientID},
+			corev1.EnvVar{Name: "LITEMLFLOW_OIDC_REDIRECT_URL", Value: auth.OIDCRedirectURL},
+		)
+		if ref := auth.OIDCClientSecret; ref != nil {
+			envVars = append(envVars, corev1.EnvVar{
+				Name: "LITEMLFLOW_OIDC_CLIENT_SECRET",
+				ValueFrom: &corev1.EnvVarSource{SecretKeyRef: &corev1.SecretKeySelector{
+					LocalObjectReference: corev1.LocalObjectReference{Name: ref.Name},
+					Key:                  ref.Key,
+				}},
+			})
+		}
+	}
 	// Basic-auth env vars from Secrets.
 	if lmf.Spec.Auth.Mode == "basic" {
 		if lmf.Spec.Auth.BasicUserSecret.Name != "" {

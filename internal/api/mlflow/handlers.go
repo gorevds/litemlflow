@@ -1058,6 +1058,11 @@ func (h *Handler) GetMetricHistory(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	asOf, err := parseAsOf(r)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "INVALID_PARAMETER_VALUE", err.Error())
+		return
+	}
 	// ?downsample=N — LTTB path; mutually exclusive with pagination.
 	if ds := r.URL.Query().Get("downsample"); ds != "" {
 		target, err := strconv.Atoi(ds)
@@ -1065,7 +1070,7 @@ func (h *Handler) GetMetricHistory(w http.ResponseWriter, r *http.Request) {
 			writeError(w, http.StatusBadRequest, "INVALID_PARAMETER_VALUE", "downsample must be a non-negative integer")
 			return
 		}
-		pts, total, err := h.Store.GetMetricHistoryDownsampled(r.Context(), runID, key, target)
+		pts, total, err := h.Store.GetMetricHistoryDownsampled(r.Context(), runID, key, target, asOf)
 		if err != nil {
 			writeStoreErr(w, err)
 			return
@@ -1088,34 +1093,13 @@ func (h *Handler) GetMetricHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	pageToken := r.URL.Query().Get("page_token")
 	hist, nextToken, err := h.Store.GetMetricHistory(r.Context(), runID, key, store.MetricHistoryOptions{
+		AsOf:       asOf,
 		MaxResults: maxResults,
 		PageToken:  pageToken,
 	})
 	if err != nil {
 		writeStoreErr(w, err)
 		return
-	}
-
-	// v1.5 time-travel: filter to entries with timestamp <= as_of.
-	// Metrics are append-only with native unix-ms timestamps so this is
-	// effectively free — no event-log replay needed.
-	asOf, err := parseAsOf(r)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "INVALID_PARAMETER_VALUE", err.Error())
-		return
-	}
-	if asOf > 0 {
-		filtered := hist[:0]
-		for _, m := range hist {
-			if m.Timestamp <= asOf {
-				filtered = append(filtered, m)
-			}
-		}
-		hist = filtered
-		// Pagination tokens encode timestamp:step, so they remain
-		// valid relative to the filtered window. Next-page may still
-		// produce post-asOf rows the caller will discard; acceptable
-		// for v1.5-rc1 (the toolchain rarely paginates with as_of).
 	}
 
 	writeJSON(w, getMetricHistoryResp{Metrics: metricsToDTO(hist), NextPageToken: nextToken})
