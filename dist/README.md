@@ -97,14 +97,14 @@ binary must be named `litemlflow` (without version suffix) in that directory.
 **Steps:**
 
 1. Update `appVersion` in `dist/helm/litemlflow/Chart.yaml` to match the
-   release image tag (e.g. `v2.1.0`; `image.tag` defaults to it). Bump
+   release image tag (e.g. `v2.3.0`; `image.tag` defaults to it). Bump
    `version` for any chart change.
 2. Lint: `make dist-helm-lint`
 3. Dry-run render: `make dist-helm-template`
 4. Package: `helm package dist/helm/litemlflow/ --destination dist/`
 5. Push to OCI registry:
    ```
-   helm push dist/litemlflow-0.2.0.tgz oci://ghcr.io/gorevds/charts
+   helm push dist/litemlflow-0.2.1.tgz oci://ghcr.io/gorevds/charts
    ```
 
 ## Makefile targets
