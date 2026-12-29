@@ -13,7 +13,7 @@ All notable changes to LiteMLflow are documented here. The format follows [Keep 
 - `GET /api/v1/traces`, `GET /api/v1/traces/{trace_id}`, `GET /api/v1/prompts/{name}/aliases`.
 - OTLP over HTTP accepts protobuf and gzip, which is what OpenTelemetry SDKs send by default.
 - Artifact downloads support `Range` and `HEAD`. Invalid values of environment variables are reported at startup.
-- UI: artifact folders open in place, prompt text is shown with copy, diff and alias editing, phone layout, `More` menu for administration pages.
+- UI: artifact folders open in place, SVG artifacts have a preview, a deleted run can be restored from its page, prompt text is shown with copy, diff and alias editing, phone layout, `More` menu for administration pages.
 
 ### Fixed
 - **Search**: filters are parsed by one tokenizer; values containing `and`, quotes or operators, backticked keys, `ILIKE` and `NOT IN` work for runs, experiments and the registry. `max_results`, ordering and page tokens are consistent.
