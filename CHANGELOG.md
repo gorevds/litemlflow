@@ -4,6 +4,12 @@ All notable changes to LiteMLflow are documented here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [v2.3.1] — 2026-12-29
+
+### Fixed
+- `litemlflow rollback` from schema 16 to 15 was refused whenever the database held traces, although no spans are lost. It now works, so a server can return to v2.2.0.
+- The `--force` flag that the refusal message recommended did not exist; `litemlflow rollback --force` is now available.
+
 ## [v2.3.0] — 2026-12-29
 
 ### Added

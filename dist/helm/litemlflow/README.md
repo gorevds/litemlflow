@@ -7,7 +7,7 @@ MLflow-API-compatible experiment tracker with first-class LLM tracing.
 
 ```bash
 # From OCI registry (once published):
-helm install lmf oci://ghcr.io/gorevds/charts/litemlflow --version 0.2.1
+helm install lmf oci://ghcr.io/gorevds/charts/litemlflow --version 0.2.2
 
 # From a local clone of this repo:
 helm install lmf dist/helm/litemlflow/

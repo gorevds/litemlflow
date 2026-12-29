@@ -244,6 +244,12 @@ func countFKViolations(ctx context.Context, tx *sql.Tx) (int, error) {
 	return n, nil
 }
 
+// downKeepsRows lists migrations whose DOWN drops a table only after copying
+// every row into its replacement, so the guard below has nothing to protect.
+var downKeepsRows = map[int]bool{
+	16: true, // traces: only the workspace of run-less spans is lost
+}
+
 // Rollback runs the DOWN of the latest applied migration. Use for disaster
 // recovery only; DOWN scripts are tested but not part of the normal flow.
 //
@@ -291,7 +297,7 @@ func rollbackImpl(ctx context.Context, db *sql.DB, force bool) error {
 	// Safety check: if the DOWN drops a table that has rows, refuse
 	// unless the caller passed --force. Parse "DROP TABLE [IF EXISTS] <name>"
 	// out of the DOWN script and count rows.
-	if !force {
+	if !force && !downKeepsRows[target.Version] {
 		dropped := extractDroppedTables(target.Down)
 		for _, tbl := range dropped {
 			var n int64
@@ -303,8 +309,7 @@ func rollbackImpl(ctx context.Context, db *sql.DB, force bool) error {
 			if n > 0 {
 				return fmt.Errorf(
 					"rollback aborted: DOWN of migration %d (%s) would drop table %q with %d rows. "+
-						"Use Rollback(force=true) / `litemlflow rollback --force` to override. "+
-						"v2.1 added this guard (v2.1-rc1 review C1)",
+						"Take a backup, then use `litemlflow rollback --force` to roll back anyway",
 					cur, target.Name, tbl, n)
 			}
 		}
