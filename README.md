@@ -34,10 +34,10 @@ chmod +x /usr/local/bin/litemlflow
 litemlflow up --data ~/lmf
 
 # Docker
-docker run -p 5000:5000 -v $(pwd)/data:/data ghcr.io/gorevds/litemlflow:latest up
+docker run -p 5000:5000 -v lmf-data:/data ghcr.io/gorevds/litemlflow:latest up
 
 # Kubernetes (Helm)
-helm install lmf oci://ghcr.io/gorevds/charts/litemlflow --version 0.2.0
+git clone https://github.com/gorevds/litemlflow && helm install lmf litemlflow/dist/helm/litemlflow
 
 # Build from source (Go 1.26+)
 git clone https://github.com/gorevds/litemlflow && cd litemlflow && make build

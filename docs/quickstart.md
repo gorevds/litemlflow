@@ -8,8 +8,8 @@ curl -fsSL -o /usr/local/bin/litemlflow \
   https://github.com/gorevds/litemlflow/releases/latest/download/litemlflow-linux-amd64
 chmod +x /usr/local/bin/litemlflow
 
-docker run -p 5000:5000 -v $(pwd)/data:/data ghcr.io/gorevds/litemlflow:latest   # Docker
-helm install lmf oci://ghcr.io/gorevds/charts/litemlflow --version 0.2.0         # Kubernetes
+docker run -p 5000:5000 -v lmf-data:/data ghcr.io/gorevds/litemlflow:latest   # Docker
+git clone https://github.com/gorevds/litemlflow && helm install lmf litemlflow/dist/helm/litemlflow
 ```
 
 Homebrew, Debian, RPM and Snap packages were sunset in v1.2 (see

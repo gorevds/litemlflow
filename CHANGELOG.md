@@ -25,6 +25,7 @@ All notable changes to LiteMLflow are documented here. The format follows [Keep 
 - **Backup**: files that vanish or are still being uploaded no longer break a backup of a running server.
 - **Import**: `NaN` and infinite metric values no longer stop an MLflow import.
 - **UI**: the runs table header was not aligned with its columns; Enter confirmed a deletion while Cancel was focused; cancelling a rename saved it; slow pages overwrote the page opened after them; server error messages were hidden; bulk actions reported success on failure; times were UTC without saying so; copying failed on plain HTTP; negative values were drawn wrongly in analytics.
+- **Helm**: the chart pointed at image `v2.1.0`, which was never published; it now uses `v2.3.0`. The documented Docker command uses a named volume, which the non-root image can write to.
 - **CI**: the kind smoke test waited for a pod that did not exist yet.
 
 ### Security
