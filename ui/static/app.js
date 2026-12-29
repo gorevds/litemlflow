@@ -545,7 +545,15 @@
         if (e.key === "Escape") { this.close(); return; }
         if (e.key === "ArrowDown") { e.preventDefault(); this._moveCursor(1); return; }
         if (e.key === "ArrowUp")   { e.preventDefault(); this._moveCursor(-1); return; }
-        if (e.key === "Enter")     { e.preventDefault(); this._activate(); return; }
+        if (e.key === "Enter") {
+          e.preventDefault();
+          // Typed faster than the search: wait for the results of this text.
+          clearTimeout(this._debTimer);
+          const q = input.value.trim();
+          if (q === this._shown) this._activate();
+          else this._search(q).then(() => { if (q === this._shown && input.value.trim() === q) this._activate(); });
+          return;
+        }
       });
       input.addEventListener("input", () => {
         clearTimeout(this._debTimer);
@@ -565,6 +573,7 @@
       this._el.classList.add("open");
       const input = $("#palette-input");
       input.value = "";
+      this._shown = null;
       this._search("");
       setTimeout(() => input.focus(), 30);
     },
@@ -640,6 +649,7 @@
         if (seq !== this._seq) return; // a newer query is already running
       }
 
+      this._shown = query || "";
       this._items = items.slice(0, 12);
       this._cursor = 0;
       this._render();
@@ -1020,6 +1030,8 @@
         if (!Features.multiTenant() && Workspace.get() !== "default") {
           Workspace.set("default");
           this.route();
+        } else if (/^#\/(workspaces|about)/.test(location.hash)) {
+          this.route(); // these pages show the flags just loaded
         }
         // Workspace selector is gated on multi_tenant; init AFTER the
         // flags have resolved so the gate sees the real value.
@@ -1355,7 +1367,7 @@ with mlflow.start_run():
       const toFilter = text => {
         const t = text.trim();
         if (!t) return "";
-        if (/[=<>]|\s(i?like|in|between)\s/i.test(t)) return t;
+        if (/[=<>]|\s(i?like|between)\s|\sin\s*\(/i.test(t)) return t;
         return `attributes.run_name ILIKE '%${t.replace(/'/g, "''")}%'`;
       };
       const query = token => {
@@ -1505,7 +1517,9 @@ with mlflow.start_run():
       const renderTable = () => {
         const on = cols.filter(c => c.enabled);
         const cur = orderNow();
-        el("runs-head").innerHTML =
+        const head = el("runs-head");
+        const focused = head.contains(document.activeElement) && document.activeElement.dataset.order;
+        head.innerHTML =
           `<th class="bulk-col"><input type="checkbox" id="bulk-all" aria-label="Select all loaded runs" /></th>` +
           on.map(c => {
             const num = c.kind === "metric" ? " numeric" : "";
@@ -1515,6 +1529,10 @@ with mlflow.start_run():
             const arrow = mine ? (cur.desc ? " ↓" : " ↑") : "";
             return `<th class="${num}" aria-sort="${mine ? (cur.desc ? "descending" : "ascending") : "none"}">${kind}<button class="th-sort${mine ? " active" : ""}" data-order="${escapeHTML(c.order)}">${escapeHTML(c.label)}<i>${arrow}</i></button></th>`;
           }).join("");
+        if (focused) {
+          const again = $$("[data-order]", head).find(b => b.dataset.order === focused);
+          if (again) again.focus();
+        }
         const empty = state.filter ? "No runs match this filter."
           : state.deleted ? "No deleted runs."
           : `No runs yet. Log one from Python:<pre>import mlflow
@@ -1688,10 +1706,7 @@ with mlflow.start_run():
         const key = b.dataset.order;
         // First click: largest/newest first; second click flips.
         state.order = `${key} ${cur.key === key && cur.desc ? "ASC" : "DESC"}`;
-        reload().then(() => {
-          const again = $$("[data-order]", main).find(x => x.dataset.order === key);
-          if (again) again.focus();
-        });
+        reload();
       });
       el("runs-head").addEventListener("change", ev => {
         if (ev.target.id !== "bulk-all") return;
@@ -1758,7 +1773,8 @@ with mlflow.start_run():
       // Runs in progress: keep the first page current while nobody is working
       // with it (no selection, no open menu, tab visible).
       const timer = setInterval(() => {
-        if (document.hidden || state.pages !== 1 || BulkSelect.size() || $("details.menu[open]", main)) return;
+        if (document.hidden || state.pages !== 1 || BulkSelect.size() || $("details.menu[open], .busy, [data-selected]", main)) return;
+        if (String(getSelection()) || tbody.contains(document.activeElement)) return;
         if (state.runs.some(r => r.info.status === "RUNNING")) load(false, true);
       }, 10000);
       this.onLeave(() => clearInterval(timer));
@@ -2120,6 +2136,7 @@ with mlflow.start_run():
       const tags = allTags.filter(t => t.key !== STARRED_TAG && !t.key.startsWith("mlflow."));
       const isTrace = data.kind === "trace" || (data.spans || []).length > 0;
       const shortID = runID.slice(0, 8);
+      const deleted = data.lifecycle_stage === "deleted";
       let name = data.name || "";
       this.title(name || shortID);
 
@@ -2152,8 +2169,9 @@ with mlflow.start_run():
               <button type="submit" class="btn-primary">Show</button>
             </form>
           </details>
-          ${asOfMs ? "" : `<button id="run-delete" class="btn-danger">Delete</button>`}
+          ${asOfMs ? "" : deleted ? `<button id="run-restore" class="btn-primary">Restore</button>` : `<button id="run-delete" class="btn-danger">Delete</button>`}
         </div>
+        ${deleted ? `<div class="notice">This run is deleted.</div>` : ""}
         ${asOfMs ? `<div class="notice">Snapshot as of <strong>${formatTime(asOfMs)}</strong>, read-only. <a href="#/experiments/${expID}/runs/${runID}">Back to the current state</a></div>` : ""}
 
         <div class="run-facts">
@@ -2217,7 +2235,14 @@ with mlflow.start_run():
         starBtn.disabled = false;
       });
 
-      el("run-delete").addEventListener("click", async () => {
+      if (deleted) el("run-restore").addEventListener("click", async () => {
+        try {
+          await postJSON("/api/2.0/mlflow/runs/restore", { run_id: runID });
+          showToast("Run restored");
+          if (main.isConnected) this.route();
+        } catch (err) { showError("Restore failed", err); }
+      });
+      else el("run-delete").addEventListener("click", async () => {
         if (!await Modal.confirm({
           title: "Delete this run?", danger: true, primaryLabel: "Delete",
           message: "It moves to the Deleted view of its experiment, where you can restore it.",
@@ -2240,6 +2265,7 @@ with mlflow.start_run():
           if (!main.isConnected) return;
           const metrics = kv(now.metrics);
           const before = el("run-metrics").innerHTML;
+          if (String(getSelection())) return; // someone is copying a value
           el("run-metrics").innerHTML = metricRows(metrics);
           el("run-params").innerHTML = kvRows(kv(now.params), "mono", v => escapeHTML(v));
           el("run-duration").textContent = durationOf(now);
@@ -2365,14 +2391,14 @@ with mlflow.start_run():
       if (saveBtn) {
         saveBtn.addEventListener("click", async () => {
           const newContent = textarea.value;
+          const noteSection = noteCard.parentElement;
           try {
             const resp = await fetchJSON(`/api/v1/runs/${runID}/note`, {
               method: "PUT",
               body: JSON.stringify({ content: newContent }),
             });
             // Re-render note card with fresh data
-            const noteSection = $("#notes-section");
-            if (noteSection) {
+            if (noteSection.isConnected) { // still on this run's page
               noteSection.innerHTML = "<h2>Notes</h2>" + this._renderNoteCard(newContent ? resp : null);
               this._wireNoteCard(runID, newContent ? resp : null);
             }
@@ -2406,7 +2432,18 @@ with mlflow.start_run():
 
       const preview = async (slot, path) => {
         const ext = path.includes(".") ? path.split(".").pop().toLowerCase() : "";
-        if (["png", "jpg", "jpeg", "gif", "svg", "webp"].includes(ext)) {
+        if (ext === "svg") {
+          // Artifacts are served as octet-stream, which browsers do not render
+          // as SVG. Inside <img> its scripts never run.
+          try {
+            const text = await (await request(url(path))).text();
+            slot.innerHTML = `<img class="artifact-img" src="data:image/svg+xml,${encodeURIComponent(text).replace(/'/g, "%27")}" alt="${escapeHTML(path)}" />`;
+          } catch (err) {
+            slot.innerHTML = `<span class="u-muted-sm">Preview unavailable: ${errText(err)}</span>`;
+          }
+          return;
+        }
+        if (["png", "jpg", "jpeg", "gif", "webp"].includes(ext)) {
           slot.innerHTML = `<img class="artifact-img" src="${escapeHTML(url(path))}" alt="${escapeHTML(path)}" />`;
           return;
         }
@@ -4500,7 +4537,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
           </label>
           <label class="aq-field">
             <span>Group by</span>
-            <select id="aq-group">${groupOpts.replace(`value="${escapeHTML(query.group_by || "")}"`, `value="${escapeHTML(query.group_by || "")}" selected`)}</select>
+            <select id="aq-group">${groupOpts}</select>
           </label>
           <label class="aq-field">
             <span>Time window</span>
@@ -4649,6 +4686,11 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
         <div id="aq-results" style="margin-top:14px">
           <div class="empty">Enter a metric and press <strong>Run query</strong>.</div>
         </div>`;
+
+      // A saved grouping may be a key that the sampled runs do not have.
+      const group = $("#aq-group", main), groupBy = query.group_by || "";
+      if (![...group.options].some(o => o.value === groupBy)) group.add(new Option(groupBy, groupBy));
+      group.value = groupBy;
 
       // Wire main run button
       $("#aq-run").addEventListener("click", runQuery);
