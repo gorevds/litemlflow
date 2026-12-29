@@ -5,7 +5,7 @@
 //	litemlflow up           [--data DIR] [--addr HOST:PORT] [--auth MODE] ...
 //	litemlflow version
 //	litemlflow migrate      [--data DIR]
-//	litemlflow rollback     [--data DIR]
+//	litemlflow rollback     [--data DIR] [--force]
 //	litemlflow backup       [--data DIR] [--out FILE]
 //	litemlflow restore      [--data DIR] [--in FILE]
 //	litemlflow import-mlflow --from URL --data DIR [--workspace WS] [--include-deleted] [--dry-run]
@@ -99,7 +99,7 @@ Usage:
                           [--s3-multipart-threshold BYTES]
                           [--otlp-grpc-addr HOST:PORT] [--trusted-proxies CIDRS]
   litemlflow migrate      [--data DIR]
-  litemlflow rollback     [--data DIR]
+  litemlflow rollback     [--data DIR] [--force]
   litemlflow backup       [--data DIR] [--out FILE]
   litemlflow restore      [--data DIR] [--in FILE]
   litemlflow import-mlflow --from MLFLOW_URL --data DIR [--workspace WS] [--include-deleted] [--dry-run]
@@ -273,6 +273,7 @@ func runMigrate(args []string) error {
 func runRollback(args []string) error {
 	fs := flag.NewFlagSet("rollback", flag.ContinueOnError)
 	dataDir := fs.String("data", "", "data directory")
+	force := fs.Bool("force", false, "roll back even if a table that holds rows is dropped (loses that data)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -285,7 +286,11 @@ func runRollback(args []string) error {
 		return err
 	}
 	defer st.Close()
-	if err := migrations.Rollback(context.Background(), st.DB()); err != nil {
+	rollback := migrations.Rollback
+	if *force {
+		rollback = migrations.RollbackForce
+	}
+	if err := rollback(context.Background(), st.DB()); err != nil {
 		return err
 	}
 	v, _ := migrations.CurrentVersion(context.Background(), st.DB())

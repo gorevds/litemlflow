@@ -69,7 +69,7 @@ Locked-in via `.github/scripts/check_gosec.py`. CI fails on any new HIGH outside
 # rule  file:line                                            why
 
 # G115 — integer conversions where range is bounded by construction
-G115 cmd/litemlflow/main.go:718                              tar restore mode mask: hdr.Mode &= 0o640 then cast — values are bounded
+G115 cmd/litemlflow/main.go:723                              tar restore mode mask: hdr.Mode &= 0o640 then cast — values are bounded
 G115 internal/model/types.go:263                             id-gen byte extraction byte(t>>(8*i)); <=255 by construction
 G115 internal/model/types.go:269                             ditto
 G115 internal/model/types.go:284                             ditto
@@ -84,7 +84,7 @@ G118 internal/server/middleware.go:323                       session-touch must 
 G122 cmd/litemlflow/restore_storage.go:71                     restore walks its own freshly extracted staging directory; links are rejected during extraction
 
 # G704 — SSRF taint: healthcheck --url is supplied by the operator invoking the CLI
-G704 cmd/litemlflow/main.go:892                              `litemlflow healthcheck --url`; operator-supplied, no remote input
+G704 cmd/litemlflow/main.go:897                              `litemlflow healthcheck --url`; operator-supplied, no remote input
 
 # G701 — SQL injection via taint analysis: false positive
 G701 internal/store/sqlite.go:88                             PRAGMA mmap_size=%d; value is a validated int64 (>0) parsed from an operator env var, and SQLite PRAGMA arguments cannot be parameterized with placeholders
