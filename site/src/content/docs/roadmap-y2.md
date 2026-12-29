@@ -137,7 +137,7 @@ These take ~2 weeks each but are sequential not parallel (security firm scheduli
 
 ## How a session continues this plan
 
-If you (or another Claude session) pick this up cold:
+If you pick this up cold:
 
 1. Open this file. Find sections marked `[in-progress]` — those are live.
 2. `git status && make test` to confirm the baseline.

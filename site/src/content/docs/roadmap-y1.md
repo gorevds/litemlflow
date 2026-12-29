@@ -175,7 +175,7 @@ If you're an agent or human picking this up cold:
 1. Open this file. Find sections marked `[in-progress]` or "[done]" — those are the only meaningful state.
 2. Run `git status` and `make test` to confirm the working state.
 3. Check `CHANGELOG.md` for the most recent shipped version.
-4. The work breakdown is in TaskList (sessions inside Claude Code) or in GitHub Projects (sessions outside).
+4. The work breakdown is in TaskList or in GitHub Projects.
 5. Pick an unstarted item, claim it (assign yourself), do it, PR.
 
 The roadmap is a contract with the future. If circumstances change (e.g., a competitor releases something we need to react to, a contributor proposes a bigger refactor), update this doc *first*, then code.

@@ -68,7 +68,6 @@ ui/node_modules/
 
 # Coverage reports
 *.lcov
-.claude/
 
 # Repo-root binary (anchored — must NOT match python/litemlflow/...)
 /litemlflow
