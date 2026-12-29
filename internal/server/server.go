@@ -256,11 +256,20 @@ func buildRouter(cfg config.Config, logger *slog.Logger, st store.Store, art art
 	// Prometheus can scrape without credentials even when auth=basic.
 	r.Get("/metrics", func(w http.ResponseWriter, req *http.Request) {
 		std.RefreshProcess()
+		if sqlSt, ok := st.(*store.SQLiteStore); ok {
+			if n, err := sqlSt.CountActiveSessions(req.Context()); err == nil {
+				std.ActiveSessions.Set(float64(n))
+			}
+		}
 		metrics.Handler(reg)(w, req)
 	})
 
 	// Mount API surfaces.
-	mlh := &mlflow.Handler{Store: st, Artifacts: art, Dispatcher: dispatcher, MaxArtifactSize: cfg.MaxArtifactSize}
+	mlh := &mlflow.Handler{
+		Store: st, Artifacts: art, Dispatcher: dispatcher, MaxArtifactSize: cfg.MaxArtifactSize,
+		OnRunCreated:    func() { std.RunsCreatedTotal.Inc() },
+		OnMetricsLogged: func(n int) { std.MetricsLoggedTotal.Add(float64(n)) },
+	}
 	mlh.Mount(r)
 
 	// AUTH-OIDC: build native handler with full auth wiring.
@@ -283,18 +292,14 @@ func buildRouter(cfg config.Config, logger *slog.Logger, st store.Store, art art
 	nat.Mount(r)
 
 	// UI (and root redirect).
-	uiHandler := http.StripPrefix("/ui/", http.FileServer(http.FS(uiFS)))
+	uiHandler := http.StripPrefix("/ui/", uiFileServer(uiFS))
 	r.Get("/", func(w http.ResponseWriter, req *http.Request) {
 		http.Redirect(w, req, "/ui/", http.StatusFound)
 	})
 	r.Get("/ui", func(w http.ResponseWriter, req *http.Request) {
 		http.Redirect(w, req, "/ui/", http.StatusFound)
 	})
-	r.Get("/ui/*", func(w http.ResponseWriter, req *http.Request) {
-		// Serve index.html for the root of /ui/ since http.FileServer
-		// auto-redirects, which interferes with our subapp paths.
-		uiHandler.ServeHTTP(w, req)
-	})
+	r.Get("/ui/*", uiHandler.ServeHTTP)
 
 	return r
 }

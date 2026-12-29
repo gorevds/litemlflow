@@ -164,6 +164,8 @@ type Store interface {
 
 	// Runs.
 	CreateRun(ctx context.Context, r *model.Run) error
+	// CreateRunWithTags inserts a run and its initial tags atomically.
+	CreateRunWithTags(ctx context.Context, r *model.Run, tags []model.KV) error
 	GetRun(ctx context.Context, id string) (*model.Run, error)
 	// GetRunInWorkspace returns the run only if it belongs to the given
 	// workspace (via its experiment); otherwise ErrNotFound. Used by native
@@ -174,7 +176,13 @@ type Store interface {
 	SetRunLifecycle(ctx context.Context, id string, stage string) error
 	SearchRuns(ctx context.Context, opt SearchOptions) (SearchResult[*model.Run], error)
 
+	// GetRunsData batch-loads latest metrics, params, tags and dataset inputs
+	// for a page of runs, keyed by run ID.
+	GetRunsData(ctx context.Context, runIDs []string) (map[string]*RunData, error)
+
 	// Metrics, params, tags.
+	// LogBatch writes metrics, params and tags in one transaction.
+	LogBatch(ctx context.Context, runID string, b RunBatch) error
 	LogMetric(ctx context.Context, runID string, m model.Metric) error
 	LogMetrics(ctx context.Context, runID string, ms []model.Metric) error
 	LogParam(ctx context.Context, runID string, p model.Param) error
@@ -206,7 +214,9 @@ type Store interface {
 	// Traces.
 	InsertSpans(ctx context.Context, spans []model.Span) error
 	GetSpansByRun(ctx context.Context, runID string) ([]model.Span, error)
-	GetSpansByTrace(ctx context.Context, traceID string) ([]model.Span, error)
+	GetSpansByTrace(ctx context.Context, workspaceID, traceID string) ([]model.Span, error)
+	// ListTraces returns one summary per trace, most recent first.
+	ListTraces(ctx context.Context, opt TraceListOptions) (SearchResult[*TraceSummary], error)
 
 	// Prompts.
 	CreatePrompt(ctx context.Context, workspaceID string, p *model.Prompt) (int64, error)

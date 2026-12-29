@@ -34,6 +34,12 @@ type Store interface {
 	List(runID, dir string) ([]ListEntry, error)
 }
 
+// tempPrefix marks an upload in progress. Such files are never listed.
+const tempPrefix = ".lmf-upload-"
+
+// IsTempFile reports whether name (a base name) is an unfinished upload.
+func IsTempFile(name string) bool { return strings.HasPrefix(name, tempPrefix) }
+
 // ListEntry describes one element of an artifact directory.
 type ListEntry struct {
 	Path  string // path relative to the run's artifact root
@@ -79,15 +85,20 @@ func (f *FilesystemStore) Upload(runID, relPath string, r io.Reader, maxSize int
 	if err := os.MkdirAll(filepath.Dir(abs), 0o750); err != nil {
 		return fmt.Errorf("mkdir parent: %w", err)
 	}
-	tmp := abs + ".part"
-	out, err := os.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0o640)
+	// A unique temp name: two uploads of the same path must not write into
+	// each other's file. The last rename wins.
+	out, err := os.CreateTemp(filepath.Dir(abs), tempPrefix+"*")
 	if err != nil {
 		return fmt.Errorf("open tmp: %w", err)
 	}
+	tmp := out.Name()
 	defer func() {
 		_ = out.Close()
 		_ = os.Remove(tmp) // no-op if rename succeeded
 	}()
+	if err := out.Chmod(0o640); err != nil {
+		return fmt.Errorf("chmod tmp: %w", err)
+	}
 	var src io.Reader = r
 	if maxSize > 0 {
 		// LimitReader returns N+1 bytes' worth of work — we detect overflow
@@ -173,6 +184,9 @@ func (f *FilesystemStore) List(runID, dir string) ([]ListEntry, error) {
 	}
 	out := make([]ListEntry, 0, len(entries))
 	for _, e := range entries {
+		if IsTempFile(e.Name()) {
+			continue
+		}
 		info, err := e.Info()
 		if err != nil {
 			continue

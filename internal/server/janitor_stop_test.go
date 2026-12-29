@@ -24,6 +24,8 @@ func (c *countingJanitorStore) ArchiveStaleRuns(_ context.Context, _ int64) (int
 func (c *countingJanitorStore) PruneEventsBefore(_ context.Context, _ int64) (int, error) {
 	return 0, nil
 }
+func (c *countingJanitorStore) GarbageCollectSessions(context.Context) (int, error) { return 0, nil }
+
 func (c *countingJanitorStore) n() int {
 	c.mu.Lock()
 	defer c.mu.Unlock()

@@ -182,7 +182,7 @@ type setMemberRoleReq struct {
 // AddMember handles PUT /api/v1/workspaces/{id}/members/{userID}.
 func (h *Handler) AddMember(w http.ResponseWriter, r *http.Request) {
 	wsID := chi.URLParam(r, "id")
-	userID := chi.URLParam(r, "userID")
+	userID := pathParam(r, "userID")
 	var req setMemberRoleReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeBadRequest(w, err)
@@ -202,7 +202,7 @@ func (h *Handler) AddMember(w http.ResponseWriter, r *http.Request) {
 // RemoveMember handles DELETE /api/v1/workspaces/{id}/members/{userID}.
 func (h *Handler) RemoveMember(w http.ResponseWriter, r *http.Request) {
 	wsID := chi.URLParam(r, "id")
-	userID := chi.URLParam(r, "userID")
+	userID := pathParam(r, "userID")
 	if err := h.Store.RemoveMember(r.Context(), wsID, userID); err != nil {
 		writeStoreErr(w, err)
 		return

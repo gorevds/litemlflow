@@ -9,7 +9,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"math"
 	"os"
 	"sort"
 	"strconv"
@@ -136,7 +135,14 @@ func (s *SQLiteStore) CreateExperiment(ctx context.Context, e *model.Experiment)
 		e.WorkspaceID = "default"
 	}
 
-	res, err := s.db.ExecContext(ctx, `
+	// One transaction: a tag failure must not leave a half-created experiment
+	// behind that makes the client's retry fail with ALREADY_EXISTS.
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `
 		INSERT INTO experiments(name, artifact_location, lifecycle_stage, creation_time, last_update_time, workspace_id)
 		VALUES (?, ?, ?, ?, ?, ?)
 	`, e.Name, e.ArtifactLocation, e.LifecycleStage, e.CreationTime, e.LastUpdateTime, e.WorkspaceID)
@@ -157,16 +163,25 @@ func (s *SQLiteStore) CreateExperiment(ctx context.Context, e *model.Experiment)
 		// directly to a path that only exists on the server.
 		// See docs/spec/api-mlflow-compat.md for the routing details.
 		loc := "mlflow-artifacts:/" + strconv.FormatInt(id, 10)
-		if _, err := s.db.ExecContext(ctx,
+		if _, err := tx.ExecContext(ctx,
 			`UPDATE experiments SET artifact_location = ? WHERE id = ?`, loc, id); err != nil {
 			return 0, err
 		}
 		e.ArtifactLocation = loc
 	}
 	for _, t := range e.Tags {
-		if err := s.SetExperimentTag(ctx, id, t.Key, t.Value); err != nil {
+		if err := invalidValue(model.ValidKey(t.Key)); err != nil {
 			return 0, err
 		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO experiment_tags(experiment_id, key, value) VALUES (?, ?, ?)
+			ON CONFLICT(experiment_id, key) DO UPDATE SET value = excluded.value
+		`, id, t.Key, t.Value); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
 	}
 	return id, nil
 }
@@ -320,9 +335,8 @@ func (s *SQLiteStore) ListProjects(ctx context.Context, workspaceID string) ([]P
 	return out, rows.Err()
 }
 
-// SearchExperiments returns experiments matching opt. Supports a tiny subset
-// of MLflow filter syntax in v0.1: an empty filter, or `name = '...'` /
-// `name LIKE '...'`.
+// SearchExperiments returns experiments matching opt. See filter.go for the
+// supported filter syntax.
 // If opt.WorkspaceID is empty, results are scoped to "default".
 func (s *SQLiteStore) SearchExperiments(ctx context.Context, opt SearchOptions) (SearchResult[*model.Experiment], error) {
 	if opt.MaxResults <= 0 {
@@ -450,89 +464,7 @@ func (s *SQLiteStore) loadExperimentTags(ctx context.Context, exps []*model.Expe
 	return nil
 }
 
-// parseExperimentFilter handles a tiny subset of MLflow's expression
-// language sufficient for our targeted test matrix.
-func parseExperimentFilter(f string) (string, []any, error) {
-	parts := strings.Fields(f)
-	// Accept: name = 'foo'  |  name LIKE 'foo%'
-	if len(parts) >= 3 && parts[0] == "name" {
-		op := strings.ToUpper(parts[1])
-		if op != "=" && op != "LIKE" {
-			return "", nil, invalidFilter("unsupported operator %q in filter", parts[1])
-		}
-		val := strings.TrimSpace(strings.Join(parts[2:], " "))
-		val = strings.Trim(val, "'\"")
-		return "name " + op + " ?", []any{val}, nil
-	}
-	return "", nil, invalidFilter("unsupported filter %q (only name = / name LIKE supported in v0.1)", f)
-}
-
 // ----- runs -----
-
-// CreateRun inserts a new run. The caller is expected to provide an ID
-// (typically via model.NewRunID).
-func (s *SQLiteStore) CreateRun(ctx context.Context, r *model.Run) error {
-	if r.ID == "" {
-		r.ID = model.NewRunID()
-	}
-	if r.Status == "" {
-		r.Status = model.StatusRunning
-	}
-	if r.Kind == "" {
-		r.Kind = model.KindClassic
-	}
-	if r.LifecycleStage == "" {
-		r.LifecycleStage = model.LifecycleActive
-	}
-	if r.StartTime == 0 {
-		r.StartTime = time.Now().UnixMilli()
-	}
-	if r.ArtifactURI == "" {
-		// Use the proxy URI scheme that the MLflow client recognizes for
-		// HTTP-routed artifact transfer. The actual filesystem mapping is
-		// handled by the artifact router (which uses run_id as scope), so
-		// the URI path only needs to contain the run ID.
-		r.ArtifactURI = "mlflow-artifacts:/" + r.ID
-	}
-	const insertRun = `
-		INSERT INTO runs(id, experiment_id, name, status, start_time, end_time, artifact_uri, lifecycle_stage, user_id, source_type, source_name, run_kind)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
-	insertArgs := []any{r.ID, r.ExperimentID, nilIfEmpty(r.Name), r.Status, r.StartTime, r.EndTime, r.ArtifactURI, r.LifecycleStage, nilIfEmpty(r.UserID), nilIfEmpty(r.SourceType), nilIfEmpty(r.SourceName), r.Kind}
-	mapInsertErr := func(err error) error {
-		if isUniqueViolation(err) {
-			return ErrAlreadyExists
-		}
-		if isFKViolation(err) {
-			return ErrNotFound
-		}
-		return err
-	}
-
-	// No parent: a single INSERT needs no explicit txn (SQLite wraps it in an
-	// implicit one). Only the parent path writes multiple rows + events that
-	// must be atomic, so reserve the txn for that case.
-	if r.ParentRunID == "" {
-		if _, err := s.db.ExecContext(ctx, insertRun, insertArgs...); err != nil {
-			return mapInsertErr(err)
-		}
-		return nil
-	}
-
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, insertRun, insertArgs...); err != nil {
-		return mapInsertErr(err)
-	}
-	// Persist parent_run_id and mirror as tag in the same txn so the run row,
-	// parent column, mirror tag, and time-travel events are atomic.
-	if err := setParentRunID(ctx, tx, r.ID, r.ParentRunID); err != nil {
-		return mapInsertErr(err)
-	}
-	return tx.Commit()
-}
 
 // GetRun returns the run with the given ID.
 func (s *SQLiteStore) GetRun(ctx context.Context, id string) (*model.Run, error) {
@@ -607,6 +539,15 @@ func (s *SQLiteStore) UpdateRun(ctx context.Context, id string, status *string, 
 			return err
 		}
 	}
+	if name != nil {
+		// MLflow clients read the name from the mlflow.runName tag too; keep an
+		// existing one from contradicting the renamed run.
+		if old, ok := readTagValue(ctx, tx, id, runNameTag); ok && old != *name {
+			if err := upsertTag(ctx, tx, id, model.KV{Key: runNameTag, Value: *name}); err != nil {
+				return err
+			}
+		}
+	}
 	return tx.Commit()
 }
 
@@ -639,8 +580,8 @@ func (s *SQLiteStore) SetRunLifecycle(ctx context.Context, id, stage string) err
 	return tx.Commit()
 }
 
-// SearchRuns lists runs matching opt. v0.1 supports filter by experiment IDs,
-// lifecycle, and a few simple `metrics.x > N` / `params.x = '...'` clauses.
+// SearchRuns lists runs matching opt. See filter.go for the filter syntax and
+// parseRunOrder for order_by.
 func (s *SQLiteStore) SearchRuns(ctx context.Context, opt SearchOptions) (SearchResult[*model.Run], error) {
 	if opt.MaxResults <= 0 {
 		opt.MaxResults = 1000
@@ -897,7 +838,7 @@ func (s *SQLiteStore) SearchRunsByName(ctx context.Context, workspaceID, query s
 	if max > 50 {
 		max = 50
 	}
-	pattern := "%" + query + "%"
+	escaped := escapeLike(query)
 	rows, err := s.db.QueryContext(ctx, `
 		SELECT r.id, r.experiment_id, COALESCE(r.name,''), r.status, r.start_time, r.end_time, r.artifact_uri,
 		       r.lifecycle_stage, COALESCE(r.user_id,''), COALESCE(r.source_type,''), COALESCE(r.source_name,''), r.run_kind
@@ -905,10 +846,10 @@ func (s *SQLiteStore) SearchRunsByName(ctx context.Context, workspaceID, query s
 		JOIN experiments e ON e.id = r.experiment_id
 		WHERE e.workspace_id = ?
 		  AND r.lifecycle_stage = 'active'
-		  AND (r.name LIKE ? OR r.id LIKE ?)
+		  AND (r.name LIKE ? ESCAPE '\' OR r.id LIKE ? ESCAPE '\')
 		ORDER BY r.start_time DESC
 		LIMIT ?
-	`, workspaceID, pattern, query+"%", max)
+	`, workspaceID, "%"+escaped+"%", escaped+"%", max)
 	if err != nil {
 		return nil, err
 	}
@@ -952,7 +893,7 @@ type runOrderCol struct {
 // Correlated-subquery projections for computed order columns. Each contains
 // exactly one '?' bound to the metric/param/tag key.
 const (
-	metricOrderProj = `(SELECT value FROM metrics WHERE metrics.run_id = runs.id AND metrics.key = ? ORDER BY metrics.timestamp DESC, metrics.step DESC LIMIT 1)`
+	metricOrderProj = `(SELECT value FROM metrics_latest WHERE metrics_latest.run_id = runs.id AND metrics_latest.key = ?)`
 	paramOrderProj  = `(SELECT value FROM params WHERE params.run_id = runs.id AND params.key = ? LIMIT 1)`
 	tagOrderProj    = `(SELECT value FROM tags WHERE tags.run_id = runs.id AND tags.key = ? LIMIT 1)`
 )
@@ -996,60 +937,32 @@ func runColValue(r *model.Run, key string) any {
 // `id` tie-break so the total order is deterministic (required for a stable
 // keyset cursor).
 func parseRunOrder(order []string) ([]runOrderCol, error) {
-	colMap := map[string]string{
-		"attributes.start_time": "start_time",
-		"attributes.end_time":   "end_time",
-		"attributes.status":     "status",
-		"attributes.run_name":   "name",
-		"attributes.run_id":     "id",
-		"start_time":            "start_time",
-		"end_time":              "end_time",
-		"status":                "status",
-		"run_name":              "name",
-		"run_id":                "id",
-	}
 	var cols []runOrderCol
 	for _, o := range order {
-		fields := strings.Fields(o)
-		if len(fields) == 0 {
+		field, desc, err := parseOrderBy(o)
+		if err != nil {
+			return nil, err
+		}
+		if field == "" {
 			continue
 		}
-		rawKey := fields[0]
-		desc := false
-		if len(fields) > 1 {
-			switch strings.ToUpper(fields[1]) {
-			case "ASC":
-			case "DESC":
-				desc = true
-			default:
-				return nil, fmt.Errorf("%w: invalid order_by direction %q", ErrInvalidFilter, fields[1])
-			}
+		entity, key, ok := splitEntity(field)
+		if ok && key == "" {
+			return nil, invalidFilter("empty key in order_by %q", o)
 		}
 		switch {
-		case strings.HasPrefix(rawKey, "metrics."):
-			k := strings.TrimPrefix(rawKey, "metrics.")
-			if k == "" {
-				return nil, fmt.Errorf("%w: empty metric key in order_by", ErrInvalidFilter)
-			}
-			cols = append(cols, runOrderCol{desc: desc, computed: true, proj: metricOrderProj, arg: k})
-		case strings.HasPrefix(rawKey, "params."):
-			k := strings.TrimPrefix(rawKey, "params.")
-			if k == "" {
-				return nil, fmt.Errorf("%w: empty param key in order_by", ErrInvalidFilter)
-			}
-			cols = append(cols, runOrderCol{desc: desc, computed: true, proj: paramOrderProj, arg: k, textSentinel: true})
-		case strings.HasPrefix(rawKey, "tags."):
-			k := strings.TrimPrefix(rawKey, "tags.")
-			if k == "" {
-				return nil, fmt.Errorf("%w: empty tag key in order_by", ErrInvalidFilter)
-			}
-			cols = append(cols, runOrderCol{desc: desc, computed: true, proj: tagOrderProj, arg: k, textSentinel: true})
+		case ok && entity == "metric":
+			cols = append(cols, runOrderCol{desc: desc, computed: true, proj: metricOrderProj, arg: key})
+		case ok && entity == "param":
+			cols = append(cols, runOrderCol{desc: desc, computed: true, proj: paramOrderProj, arg: key, textSentinel: true})
+		case ok && entity == "tag":
+			cols = append(cols, runOrderCol{desc: desc, computed: true, proj: tagOrderProj, arg: key, textSentinel: true})
 		default:
-			key, ok := colMap[rawKey]
-			if !ok {
-				return nil, fmt.Errorf("%w: unsupported order_by column %q", ErrInvalidFilter, rawKey)
+			col, _, known := runAttrColumn(key)
+			if !ok || !known || col == "user_id" || col == "artifact_uri" {
+				return nil, invalidFilter("unsupported order_by column %q", field)
 			}
-			cols = append(cols, runOrderCol{key: key, desc: desc})
+			cols = append(cols, runOrderCol{key: col, desc: desc})
 		}
 	}
 	if len(cols) == 0 {
@@ -1131,529 +1044,11 @@ func keysetPredicate(cols []keysetCol, cur []any) (string, []any) {
 	return "(" + strings.Join(ors, " OR ") + ")", args
 }
 
-// parseRunFilter supports a tiny subset:
-//
-//	status = 'FINISHED'
-//	params.X = 'value'
-//	metrics.X > 0.5     (uses the latest metric value)
-//	tags.X = 'value'
-//
-// Multiple AND-joined predicates are supported.
-func parseRunFilter(f string) (string, []any, error) {
-	clauses := splitOnAnd(f)
-	var sqlParts []string
-	var args []any
-	for _, c := range clauses {
-		c = strings.TrimSpace(c)
-		if c == "" {
-			continue
-		}
-		clause, cargs, err := parseRunPredicate(c)
-		if err != nil {
-			return "", nil, err
-		}
-		sqlParts = append(sqlParts, clause)
-		args = append(args, cargs...)
-	}
-	if len(sqlParts) == 0 {
-		return "1=1", nil, nil
-	}
-	return strings.Join(sqlParts, " AND "), args, nil
-}
-
-func splitOnAnd(s string) []string {
-	upper := strings.ToUpper(s)
-	out := []string{}
-	last := 0
-	depth := 0
-	inQuote := false
-	inBetween := false // true after BETWEEN until we consume its AND
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		switch ch {
-		case '\'':
-			inQuote = !inQuote
-		case '(':
-			if !inQuote {
-				depth++
-			}
-		case ')':
-			if !inQuote {
-				depth--
-			}
-		}
-		if !inQuote && depth == 0 && i+9 <= len(s) && upper[i:i+9] == " BETWEEN " {
-			inBetween = true
-		}
-		if !inQuote && depth == 0 && i+5 <= len(s) && upper[i:i+5] == " AND " {
-			if inBetween {
-				// This AND belongs to the BETWEEN clause, skip it.
-				inBetween = false
-				i += 4
-				continue
-			}
-			out = append(out, s[last:i])
-			last = i + 5
-			i += 4
-		}
-	}
-	out = append(out, s[last:])
-	return out
-}
-
-// parseRunPredicate matches the first occurrence of any of the supported
-// operators (longest first to avoid eating "<=" as "<"). Predicates with
-// multiple operators in their right-hand side (e.g. "x = a=b") are treated
-// as having a literal "a=b" right-hand side; we do not attempt to detect
-// malformed expressions. Callers wanting strict parsing should pre-validate.
-//
-// Supported operators:
-//   - =, !=, <, <=, >, >= for all field types (numeric or string)
-//   - LIKE for string fields
-//   - IN ('a','b','c') for attributes (e.g. attributes.run_id IN (...))
-//   - BETWEEN x AND y for numeric metrics
-func parseRunPredicate(c string) (string, []any, error) {
-	// Check for IN operator first (before generic op scan).
-	if clause, args, err, ok := tryParseIN(c); ok {
-		return clause, args, err
-	}
-	// Check for BETWEEN operator.
-	if clause, args, err, ok := tryParseBETWEEN(c); ok {
-		return clause, args, err
-	}
-
-	for _, op := range []string{">=", "<=", "!=", "=", ">", "<", " LIKE "} {
-		opUpper := strings.ToUpper(op)
-		idx := -1
-		if op == " LIKE " {
-			idx = strings.Index(strings.ToUpper(c), opUpper)
-		} else {
-			idx = strings.Index(c, op)
-		}
-		if idx < 0 {
-			continue
-		}
-		left := strings.TrimSpace(c[:idx])
-		right := strings.TrimSpace(c[idx+len(op):])
-		right = strings.Trim(right, "'\"")
-
-		realOp := strings.TrimSpace(op)
-		if realOp == "" {
-			realOp = "LIKE"
-		}
-
-		switch {
-		case left == "status":
-			return "status " + realOp + " ?", []any{right}, nil
-		case strings.HasPrefix(left, "params."):
-			key := strings.TrimPrefix(left, "params.")
-			return "id IN (SELECT run_id FROM params WHERE key = ? AND value " + realOp + " ?)", []any{key, right}, nil
-		case strings.HasPrefix(left, "tags."):
-			key := strings.TrimPrefix(left, "tags.")
-			return "id IN (SELECT run_id FROM tags WHERE key = ? AND value " + realOp + " ?)", []any{key, right}, nil
-		case strings.HasPrefix(left, "metrics."):
-			key := strings.TrimPrefix(left, "metrics.")
-			// Use the most recent metric value per (run, key).
-			val, err := strconv.ParseFloat(right, 64)
-			if err != nil {
-				return "", nil, invalidFilter("metric value must be numeric, got %q", right)
-			}
-			return `id IN (
-				SELECT run_id FROM metrics m1
-				WHERE key = ?
-				  AND (timestamp, step) = (
-					SELECT timestamp, step FROM metrics m2
-					WHERE m2.run_id = m1.run_id AND m2.key = m1.key
-					ORDER BY timestamp DESC, step DESC LIMIT 1
-				  )
-				  AND value ` + realOp + ` ?
-			)`, []any{key, val}, nil
-		case strings.HasPrefix(left, "attributes."):
-			col := strings.TrimPrefix(left, "attributes.")
-			whitelist := map[string]string{
-				"status":     "status",
-				"start_time": "start_time",
-				"end_time":   "end_time",
-				"run_name":   "name",
-				"run_id":     "id",
-			}
-			scol, ok := whitelist[col]
-			if !ok {
-				return "", nil, invalidFilter("unsupported attribute %q", col)
-			}
-			return scol + " " + realOp + " ?", []any{right}, nil
-		}
-	}
-	return "", nil, fmt.Errorf("%w: unable to parse predicate %q", ErrInvalidFilter, c)
-}
-
-// tryParseIN handles "left IN ('a','b','c')" predicates.
-// Returns (clause, args, err, matched).
-func tryParseIN(c string) (string, []any, error, bool) {
-	upper := strings.ToUpper(c)
-	inIdx := strings.Index(upper, " IN (")
-	if inIdx < 0 {
-		return "", nil, nil, false
-	}
-	left := strings.TrimSpace(c[:inIdx])
-	rest := strings.TrimSpace(c[inIdx+5:]) // skip " IN ("
-	// Find the closing paren
-	closeIdx := strings.LastIndex(rest, ")")
-	if closeIdx < 0 {
-		return "", nil, invalidFilter("IN predicate missing closing ')'"), true
-	}
-	inner := rest[:closeIdx]
-	vals, err := parseINValues(inner)
-	if err != nil {
-		return "", nil, err, true
-	}
-	if len(vals) == 0 {
-		return "", nil, invalidFilter("IN predicate has no values"), true
-	}
-	marks := strings.TrimRight(strings.Repeat("?,", len(vals)), ",")
-	args := make([]any, len(vals))
-	for i, v := range vals {
-		args[i] = v
-	}
-	switch {
-	case left == "status":
-		return "status IN (" + marks + ")", args, nil, true
-	case strings.HasPrefix(left, "attributes."):
-		col := strings.TrimPrefix(left, "attributes.")
-		whitelist := map[string]string{
-			"status":     "status",
-			"run_id":     "id",
-			"run_name":   "name",
-			"start_time": "start_time",
-			"end_time":   "end_time",
-		}
-		scol, ok := whitelist[col]
-		if !ok {
-			return "", nil, invalidFilter("unsupported attribute %q in IN predicate", col), true
-		}
-		return scol + " IN (" + marks + ")", args, nil, true
-	case strings.HasPrefix(left, "params."):
-		key := strings.TrimPrefix(left, "params.")
-		return "id IN (SELECT run_id FROM params WHERE key = ? AND value IN (" + marks + "))", append([]any{key}, args...), nil, true
-	case strings.HasPrefix(left, "tags."):
-		key := strings.TrimPrefix(left, "tags.")
-		return "id IN (SELECT run_id FROM tags WHERE key = ? AND value IN (" + marks + "))", append([]any{key}, args...), nil, true
-	}
-	return "", nil, invalidFilter("IN predicate on unsupported field %q", left), true
-}
-
-// parseINValues splits the inside of an IN (...) list into individual string values.
-// Handles both quoted ('a','b') and unquoted (1,2,3) forms.
-func parseINValues(s string) ([]string, error) {
-	s = strings.TrimSpace(s)
-	if s == "" {
-		return nil, nil
-	}
-	var vals []string
-	inQ := false
-	cur := strings.Builder{}
-	for i := 0; i < len(s); i++ {
-		ch := s[i]
-		switch {
-		case ch == '\'' && !inQ:
-			inQ = true
-		case ch == '\'' && inQ:
-			// Handle escaped quote ''
-			if i+1 < len(s) && s[i+1] == '\'' {
-				cur.WriteByte('\'')
-				i++
-			} else {
-				inQ = false
-				vals = append(vals, cur.String())
-				cur.Reset()
-				// skip whitespace + comma
-				for i+1 < len(s) && (s[i+1] == ',' || s[i+1] == ' ') {
-					i++
-				}
-			}
-		case ch == ',' && !inQ:
-			v := strings.TrimSpace(cur.String())
-			vals = append(vals, v)
-			cur.Reset()
-		default:
-			if !inQ && ch == ' ' {
-				continue // skip spaces between unquoted tokens
-			}
-			cur.WriteByte(ch)
-		}
-	}
-	if inQ {
-		return nil, invalidFilter("unterminated quote in IN list")
-	}
-	if remaining := strings.TrimSpace(cur.String()); remaining != "" {
-		vals = append(vals, remaining)
-	}
-	return vals, nil
-}
-
-// tryParseBETWEEN handles "metrics.key BETWEEN lo AND hi".
-// Returns (clause, args, err, matched).
-func tryParseBETWEEN(c string) (string, []any, error, bool) {
-	upper := strings.ToUpper(c)
-	betIdx := strings.Index(upper, " BETWEEN ")
-	if betIdx < 0 {
-		return "", nil, nil, false
-	}
-	left := strings.TrimSpace(c[:betIdx])
-	rest := strings.TrimSpace(c[betIdx+9:]) // skip " BETWEEN "
-	andIdx := strings.Index(strings.ToUpper(rest), " AND ")
-	if andIdx < 0 {
-		return "", nil, invalidFilter("BETWEEN predicate missing AND"), true
-	}
-	loStr := strings.TrimSpace(rest[:andIdx])
-	hiStr := strings.TrimSpace(rest[andIdx+5:])
-	switch {
-	case strings.HasPrefix(left, "metrics."):
-		key := strings.TrimPrefix(left, "metrics.")
-		lo, err := strconv.ParseFloat(loStr, 64)
-		if err != nil {
-			return "", nil, invalidFilter("BETWEEN lo must be numeric, got %q", loStr), true
-		}
-		hi, err := strconv.ParseFloat(hiStr, 64)
-		if err != nil {
-			return "", nil, invalidFilter("BETWEEN hi must be numeric, got %q", hiStr), true
-		}
-		return `id IN (
-			SELECT run_id FROM metrics m1
-			WHERE key = ?
-			  AND (timestamp, step) = (
-				SELECT timestamp, step FROM metrics m2
-				WHERE m2.run_id = m1.run_id AND m2.key = m1.key
-				ORDER BY timestamp DESC, step DESC LIMIT 1
-			  )
-			  AND value BETWEEN ? AND ?
-		)`, []any{key, lo, hi}, nil, true
-	case strings.HasPrefix(left, "attributes."):
-		col := strings.TrimPrefix(left, "attributes.")
-		whitelist := map[string]string{
-			"start_time": "start_time",
-			"end_time":   "end_time",
-		}
-		scol, ok := whitelist[col]
-		if !ok {
-			return "", nil, invalidFilter("BETWEEN on unsupported attribute %q", col), true
-		}
-		lo, err := strconv.ParseFloat(loStr, 64)
-		if err != nil {
-			return "", nil, invalidFilter("BETWEEN lo must be numeric, got %q", loStr), true
-		}
-		hi, err := strconv.ParseFloat(hiStr, 64)
-		if err != nil {
-			return "", nil, invalidFilter("BETWEEN hi must be numeric, got %q", hiStr), true
-		}
-		return scol + " BETWEEN ? AND ?", []any{lo, hi}, nil, true
-	}
-	return "", nil, invalidFilter("BETWEEN on unsupported field %q", left), true
-}
-
 // ----- metrics, params, tags -----
 
 // LogMetric writes a single metric observation.
 func (s *SQLiteStore) LogMetric(ctx context.Context, runID string, m model.Metric) error {
 	return s.LogMetrics(ctx, runID, []model.Metric{m})
-}
-
-// LogMetrics inserts multiple metrics in a single transaction.
-// Duplicate (run_id, key, timestamp, step) tuples are silently ignored
-// to keep idempotent retries safe.
-func (s *SQLiteStore) LogMetrics(ctx context.Context, runID string, ms []model.Metric) error {
-	if len(ms) == 0 {
-		return nil
-	}
-	if err := assertRunExists(ctx, s.db, runID); err != nil {
-		return err
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO metrics(run_id, key, value, timestamp, step) VALUES (?, ?, ?, ?, ?)
-		ON CONFLICT(run_id, key, timestamp, step) DO NOTHING
-	`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, m := range ms {
-		if err := invalidValue(model.ValidKey(m.Key)); err != nil {
-			return err
-		}
-		// Reject non-finite values: the JSON response layer cannot encode
-		// NaN/Inf, so storing them yields unreadable runs (independent-review
-		// 2.5). MLflow clients that truly need to record divergence should log
-		// a sentinel finite value or a tag instead.
-		if math.IsNaN(m.Value) || math.IsInf(m.Value, 0) {
-			return fmt.Errorf("%w: metric %q value must be finite", ErrInvalidValue, m.Key)
-		}
-		if m.Timestamp == 0 {
-			m.Timestamp = time.Now().UnixMilli()
-		}
-		if _, err := stmt.ExecContext(ctx, runID, m.Key, m.Value, m.Timestamp, m.Step); err != nil {
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-// LogParam writes an immutable parameter. Returns ErrAlreadyExists if a
-// different value is already set under the same key.
-func (s *SQLiteStore) LogParam(ctx context.Context, runID string, p model.Param) error {
-	if err := invalidValue(model.ValidKey(p.Key)); err != nil {
-		return err
-	}
-	if err := assertRunExists(ctx, s.db, runID); err != nil {
-		return err
-	}
-	// Try insert. On conflict, check whether the existing value matches.
-	_, err := s.db.ExecContext(ctx, `INSERT INTO params(run_id, key, value) VALUES (?, ?, ?)`, runID, p.Key, p.Value)
-	if err == nil {
-		return nil
-	}
-	if !isUniqueViolation(err) {
-		return err
-	}
-	var existing string
-	row := s.db.QueryRowContext(ctx, `SELECT value FROM params WHERE run_id = ? AND key = ?`, runID, p.Key)
-	if err := row.Scan(&existing); err != nil {
-		return err
-	}
-	if existing == p.Value {
-		// Idempotent re-set: same value, treat as success.
-		return nil
-	}
-	return ErrAlreadyExists
-}
-
-// LogParams writes multiple params atomically.
-func (s *SQLiteStore) LogParams(ctx context.Context, runID string, ps []model.Param) error {
-	for _, p := range ps {
-		if err := s.LogParam(ctx, runID, p); err != nil {
-			return err
-		}
-	}
-	return nil
-}
-
-// SetTag upserts a tag.
-// When the key is "mlflow.parentRunId" the value is also persisted into the
-// parent_run_id column to keep the structural field and the MLflow tag in sync.
-func (s *SQLiteStore) SetTag(ctx context.Context, runID string, t model.KV) error {
-	if err := invalidValue(model.ValidKey(t.Key)); err != nil {
-		return err
-	}
-	// Existence check and before-value read happen before the txn (write-first;
-	// see UpdateRun). v1.5 time-travel: the `before` value lets us undo the
-	// upsert at as-of read time.
-	if err := assertRunExists(ctx, s.db, runID); err != nil {
-		return err
-	}
-	beforeVal, hadBefore := readTagValue(ctx, s.db, runID, t.Key)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO tags(run_id, key, value) VALUES (?, ?, ?)
-		ON CONFLICT(run_id, key) DO UPDATE SET value = excluded.value
-	`, runID, t.Key, t.Value); err != nil {
-		return err
-	}
-	payload := map[string]any{"key": t.Key, "value": t.Value}
-	if hadBefore {
-		payload["before"] = beforeVal
-	}
-	if err := writeRunEvent(ctx, tx, EventTagSet, runID, payload); err != nil {
-		return err
-	}
-	// Keep parent_run_id column in sync with the MLflow client's tag, in the
-	// same txn so the column, mirror tag, and events all commit together.
-	if t.Key == "mlflow.parentRunId" && t.Value != "" {
-		if err := syncParentRunIDFromTag(ctx, tx, runID, t.Value); err != nil {
-			if isFKViolation(err) {
-				return fmt.Errorf("%w: parent run %q", ErrNotFound, t.Value)
-			}
-			return err
-		}
-	}
-	return tx.Commit()
-}
-
-// SetTags upserts multiple tags atomically.
-//
-// v1.5 time-travel: capture each tag's pre-value BEFORE the txn so each
-// tag_set event has a correct `before`. The upserts and their events are
-// written inside the same txn so they commit atomically (independent-review
-// P1): a rollback discards both, never leaving a tag write with no event.
-func (s *SQLiteStore) SetTags(ctx context.Context, runID string, ts []model.KV) error {
-	// Existence check and before-value reads happen before the txn (write-first;
-	// see UpdateRun).
-	if err := assertRunExists(ctx, s.db, runID); err != nil {
-		return err
-	}
-	beforeVals := make(map[string]string, len(ts))
-	for _, t := range ts {
-		if v, ok := readTagValue(ctx, s.db, runID, t.Key); ok {
-			beforeVals[t.Key] = v
-		}
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO tags(run_id, key, value) VALUES (?, ?, ?)
-		ON CONFLICT(run_id, key) DO UPDATE SET value = excluded.value
-	`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, t := range ts {
-		if err := invalidValue(model.ValidKey(t.Key)); err != nil {
-			return err
-		}
-		if _, err := stmt.ExecContext(ctx, runID, t.Key, t.Value); err != nil {
-			return err
-		}
-	}
-	// Events are written inside the same txn so the tag upserts and their
-	// time-travel events commit atomically (independent-review P1).
-	for _, t := range ts {
-		payload := map[string]any{"key": t.Key, "value": t.Value}
-		if v, ok := beforeVals[t.Key]; ok {
-			payload["before"] = v
-		}
-		if err := writeRunEvent(ctx, tx, EventTagSet, runID, payload); err != nil {
-			return err
-		}
-	}
-	// Keep parent_run_id in sync exactly as SetTag does (log-batch carries
-	// mlflow.parentRunId for nested runs). The last occurrence wins, matching
-	// the value left in the tags table by the upserts above.
-	parent := ""
-	for _, t := range ts {
-		if t.Key == "mlflow.parentRunId" {
-			parent = t.Value
-		}
-	}
-	if parent != "" {
-		if err := syncParentRunIDFromTag(ctx, tx, runID, parent); err != nil {
-			if isFKViolation(err) {
-				return fmt.Errorf("%w: parent run %q", ErrNotFound, parent)
-			}
-			return err
-		}
-	}
-	return tx.Commit()
 }
 
 // DeleteTag removes a tag. Returns ErrNotFound if absent.
@@ -1785,7 +1180,7 @@ func (s *SQLiteStore) GetMetricHistoryDownsampled(ctx context.Context, runID, ke
 
 // GetLatestMetrics returns the most recent value of every metric for a run.
 func (s *SQLiteStore) GetLatestMetrics(ctx context.Context, runID string) ([]model.Metric, error) {
-	return s.getLatestMetricsAsOf(ctx, runID, 0)
+	return s.GetLatestMetricsAsOf(ctx, runID, 0)
 }
 
 // GetLatestMetricsAsOf returns the latest metric per key whose timestamp
@@ -1797,26 +1192,20 @@ func (s *SQLiteStore) GetLatestMetrics(ctx context.Context, runID string) ([]mod
 // independent review flagged as critical (C1). The fix: do the per-key
 // "latest observation <= asOf" reduction in SQL.
 func (s *SQLiteStore) GetLatestMetricsAsOf(ctx context.Context, runID string, asOfMs int64) ([]model.Metric, error) {
-	return s.getLatestMetricsAsOf(ctx, runID, asOfMs)
-}
-
-func (s *SQLiteStore) getLatestMetricsAsOf(ctx context.Context, runID string, asOfMs int64) ([]model.Metric, error) {
-	q := `
+	q := `SELECT key, value, timestamp, step FROM metrics_latest WHERE run_id = ? ORDER BY key ASC`
+	args := []any{runID}
+	if asOfMs > 0 {
+		q = `
 		SELECT key, value, timestamp, step FROM metrics m1
 		WHERE run_id = ?
 		  AND (timestamp, step) = (
 			SELECT timestamp, step FROM metrics m2
-			WHERE m2.run_id = m1.run_id AND m2.key = m1.key`
-	args := []any{runID}
-	if asOfMs > 0 {
-		q += ` AND m2.timestamp <= ?`
-		args = append(args, asOfMs)
-	}
-	q += `
+			WHERE m2.run_id = m1.run_id AND m2.key = m1.key AND m2.timestamp <= ?
 			ORDER BY timestamp DESC, step DESC LIMIT 1
 		  )
-		ORDER BY key ASC
-	`
+		ORDER BY key ASC`
+		args = append(args, asOfMs)
+	}
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
 		return nil, err
@@ -1865,97 +1254,6 @@ func (s *SQLiteStore) GetTags(ctx context.Context, runID string) ([]model.KV, er
 			return nil, err
 		}
 		out = append(out, kv)
-	}
-	return out, rows.Err()
-}
-
-// ----- traces -----
-
-// InsertSpans bulk-inserts trace spans atomically.
-func (s *SQLiteStore) InsertSpans(ctx context.Context, spans []model.Span) error {
-	if len(spans) == 0 {
-		return nil
-	}
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-	stmt, err := tx.PrepareContext(ctx, `
-		INSERT INTO traces(id, trace_id, parent_id, run_id, name, span_kind, start_time, end_time,
-		                   attributes_json, events_json, status_code, status_message)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET
-		  run_id = COALESCE(traces.run_id, excluded.run_id),
-		  end_time = excluded.end_time,
-		  attributes_json = excluded.attributes_json,
-		  events_json = excluded.events_json,
-		  status_code = excluded.status_code,
-		  status_message = excluded.status_message
-		WHERE traces.trace_id = excluded.trace_id
-		  AND (traces.run_id IS excluded.run_id OR traces.run_id IS NULL)
-	`)
-	if err != nil {
-		return err
-	}
-	defer stmt.Close()
-	for _, sp := range spans {
-		if sp.ID == "" {
-			sp.ID = model.NewSpanID()
-		}
-		if sp.TraceID == "" {
-			sp.TraceID = sp.ID
-		}
-		res, err := stmt.ExecContext(ctx, sp.ID, sp.TraceID, nilIfEmpty(sp.ParentID), nilIfEmpty(sp.RunID),
-			sp.Name, nilIfEmpty(sp.Kind), sp.StartTimeNS, sp.EndTimeNS,
-			nilIfEmpty(sp.AttributesJSON), nilIfEmpty(sp.EventsJSON),
-			nilIfEmpty(sp.StatusCode), nilIfEmpty(sp.StatusMessage))
-		if err != nil {
-			return err
-		}
-		// The upsert only updates a span that belongs to the same trace and
-		// run; a colliding span id from another trace/run (possibly another
-		// workspace) would otherwise overwrite that span's data.
-		if n, _ := res.RowsAffected(); n == 0 {
-			return fmt.Errorf("%w: span %q already exists in a different trace or run", ErrConflict, sp.ID)
-		}
-	}
-	return tx.Commit()
-}
-
-// GetSpansByRun returns all spans associated with a run, ordered by start time.
-func (s *SQLiteStore) GetSpansByRun(ctx context.Context, runID string) ([]model.Span, error) {
-	return s.querySpans(ctx, `WHERE run_id = ? ORDER BY start_time ASC`, runID)
-}
-
-// GetSpansByTrace returns all spans for a trace_id.
-func (s *SQLiteStore) GetSpansByTrace(ctx context.Context, traceID string) ([]model.Span, error) {
-	return s.querySpans(ctx, `WHERE trace_id = ? ORDER BY start_time ASC`, traceID)
-}
-
-func (s *SQLiteStore) querySpans(ctx context.Context, where string, args ...any) ([]model.Span, error) {
-	q := `SELECT id, trace_id, COALESCE(parent_id,''), COALESCE(run_id,''), name, COALESCE(span_kind,''),
-	             start_time, end_time, COALESCE(attributes_json,''), COALESCE(events_json,''),
-	             COALESCE(status_code,''), COALESCE(status_message,'')
-	      FROM traces ` + where
-	rows, err := s.db.QueryContext(ctx, q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var out []model.Span
-	for rows.Next() {
-		var sp model.Span
-		var endTime sql.NullInt64
-		if err := rows.Scan(&sp.ID, &sp.TraceID, &sp.ParentID, &sp.RunID, &sp.Name, &sp.Kind,
-			&sp.StartTimeNS, &endTime, &sp.AttributesJSON, &sp.EventsJSON, &sp.StatusCode, &sp.StatusMessage); err != nil {
-			return nil, err
-		}
-		if endTime.Valid {
-			v := endTime.Int64
-			sp.EndTimeNS = &v
-		}
-		out = append(out, sp)
 	}
 	return out, rows.Err()
 }

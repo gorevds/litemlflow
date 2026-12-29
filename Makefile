@@ -74,10 +74,9 @@ dist-helm-template: ## Dry-run render Helm chart to /tmp/render.yaml
 	@echo "Rendered to /tmp/render.yaml"
 
 fuzz-short: ## Run each fuzz target for 20s (CI smoke run — seed corpus + brief fuzzing)
-	$(GO) test -fuzz='^FuzzParseRunPredicate$$'     -fuzztime=20s ./internal/store/
+	$(GO) test -fuzz='^FuzzParseFilter$$'     -fuzztime=20s ./internal/store/
 	$(GO) test -fuzz='^FuzzParseRunFilter$$'        -fuzztime=20s ./internal/store/
 	$(GO) test -fuzz='^FuzzParseExperimentFilter$$' -fuzztime=20s ./internal/store/
-	$(GO) test -fuzz='^FuzzSplitOnAnd$$'            -fuzztime=20s ./internal/store/
 	$(GO) test -fuzz='^FuzzVerifyIDToken$$'         -fuzztime=20s ./internal/auth/
 	$(GO) test -fuzz='^FuzzVerifyIDToken_SignatureCorruption$$' -fuzztime=20s ./internal/auth/
 	$(GO) test -fuzz='^FuzzIngestOTLP$$'            -fuzztime=20s ./internal/api/native/

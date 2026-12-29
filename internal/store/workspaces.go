@@ -97,6 +97,9 @@ func (s *SQLiteStore) UpdateWorkspace(ctx context.Context, id string, name *stri
 	res, err := s.db.ExecContext(ctx,
 		`UPDATE workspaces SET `+strings.Join(sets, ", ")+` WHERE id = ?`, args...)
 	if err != nil {
+		if isUniqueViolation(err) {
+			return ErrAlreadyExists
+		}
 		return err
 	}
 	n, _ := res.RowsAffected()

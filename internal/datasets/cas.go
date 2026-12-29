@@ -35,6 +35,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 )
 
 // CAS is a filesystem content-addressed store.
@@ -107,7 +108,7 @@ func (c *CAS) Put(r io.Reader) (string, int64, error) {
 	// stays inside one filesystem. (We can't write into the shard dir
 	// before knowing the hash, so the rename has to span dirs — they're
 	// always under the same root, which is on the same FS.)
-	tmp, err := os.CreateTemp(c.root, ".upload-*.part")
+	tmp, err := os.CreateTemp(c.root, tempPrefix+"*.part")
 	if err != nil {
 		return "", 0, fmt.Errorf("create tmp: %w", err)
 	}
@@ -204,3 +205,8 @@ func (c *CAS) Delete(hash string) error {
 	}
 	return os.Remove(full)
 }
+
+const tempPrefix = ".upload-"
+
+// IsTempFile reports whether name (a base name) is an unfinished upload.
+func IsTempFile(name string) bool { return strings.HasPrefix(name, tempPrefix) }

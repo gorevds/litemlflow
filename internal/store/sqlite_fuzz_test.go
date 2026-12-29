@@ -8,7 +8,7 @@ package store
 //
 // Run with fuzzing for a fixed duration:
 //
-//	go test -fuzz=FuzzParseRunPredicate     -fuzztime=60s ./internal/store/
+//	go test -fuzz=FuzzParseFilter           -fuzztime=60s ./internal/store/
 //	go test -fuzz=FuzzParseRunFilter        -fuzztime=60s ./internal/store/
 //	go test -fuzz=FuzzParseExperimentFilter -fuzztime=60s ./internal/store/
 //
@@ -34,56 +34,6 @@ func noUnescapedQuote(t testing.TB, clause string) {
 	}
 }
 
-// FuzzParseRunPredicate exercises the predicate parser with arbitrary input.
-// Oracle: must not panic; on success the SQL must not contain bare quotes.
-func FuzzParseRunPredicate(f *testing.F) {
-	// Seed corpus -- valid inputs.
-	seeds := []string{
-		"status = 'FINISHED'",
-		"status != 'RUNNING'",
-		"params.lr > 0.01",
-		"params.lr = '0.001'",
-		"metrics.acc BETWEEN 0 AND 1",
-		"metrics.loss < 0.5",
-		"tags.stage = 'prod'",
-		"attributes.run_name = 'my-run'",
-		"attributes.run_id IN ('abc','def')",
-		// Malformed / adversarial inputs.
-		"' OR 1=1 --",
-		"status = ''; DROP TABLE runs; --",
-		"metrics.x BETWEEN ' AND '",
-		"",
-		strings.Repeat("A", 4096),
-		"params.key = 'val'",
-		"metrics.loss > 0",
-		"attributes.run_id IN ('" + strings.Repeat("x", 1000) + "')",
-	}
-	for _, s := range seeds {
-		f.Add(s)
-	}
-
-	f.Fuzz(func(t *testing.T, input string) {
-		// Skip inputs that are not valid UTF-8; the parser operates on Go
-		// strings which are byte sequences, but malformed UTF-8 is not a
-		// realistic source of filter expressions and only exercises encoding
-		// paths, not parsing logic.
-		if !utf8.ValidString(input) {
-			t.Skip("non-UTF-8 input")
-		}
-		// Must not panic (deferred recover turns panics into fatal failures).
-		defer func() {
-			if r := recover(); r != nil {
-				t.Fatalf("parseRunPredicate panicked on %q: %v", input, r)
-			}
-		}()
-		clause, _, err := parseRunPredicate(input)
-		if err == nil {
-			// On success the generated SQL must be clean.
-			noUnescapedQuote(t, clause)
-		}
-	})
-}
-
 // FuzzParseRunFilter exercises the compound-filter parser (AND-joined clauses).
 func FuzzParseRunFilter(f *testing.F) {
 	seeds := []string{
@@ -91,7 +41,11 @@ func FuzzParseRunFilter(f *testing.F) {
 		"params.lr > 0.01 AND metrics.loss < 0.5",
 		"metrics.acc BETWEEN 0 AND 1 AND tags.stage = 'prod'",
 		"attributes.run_id IN ('a','b') AND params.model = 'gpt2'",
+		"metrics.acc BETWEEN 0 AND 1",
+		"attributes.run_id IN ('" + strings.Repeat("x", 1000) + "')",
 		// Malformed.
+		"metrics.x BETWEEN ' AND '",
+		strings.Repeat("A", 4096),
 		"' OR 1=1",
 		"AND AND AND",
 		"params.x = 'y' AND",
@@ -137,7 +91,6 @@ func FuzzParseExperimentFilter(f *testing.F) {
 		"name LIKE \"foobar\"",
 		"name = 'backslash'",
 		"not-a-filter",
-		// Unsupported operator -- must return error, not panic.
 		"name != 'x'",
 		"",
 		strings.Repeat("name = 'x", 1) + strings.Repeat("x", 500) + "'",
@@ -165,31 +118,33 @@ func FuzzParseExperimentFilter(f *testing.F) {
 	})
 }
 
-// FuzzSplitOnAnd exercises the internal AND-splitter with arbitrary inputs.
-// Oracle: must not panic and must always return at least one element.
-func FuzzSplitOnAnd(f *testing.F) {
-	seeds := []string{
-		"a AND b AND c",
+// FuzzParseFilter exercises the tokenizer and grammar shared by every search
+// endpoint. Oracle: no panic, and every parsed predicate is well-formed.
+func FuzzParseFilter(f *testing.F) {
+	for _, s := range []string{
+		"a = 1 AND b = 2 AND c = 3",
 		"metrics.x BETWEEN 0 AND 1",
-		"a AND metrics.x BETWEEN 0 AND 1 AND b",
+		"a = 1 AND metrics.x BETWEEN 0 AND 1 AND b = 'x AND y'",
+		"params.`my key` = \"it's\"",
+		"a NOT IN ('x', 'y')",
 		"",
 		"no-and-at-all",
 		"' AND '",
-		strings.Repeat("x AND ", 200) + "y",
-	}
-	for _, s := range seeds {
+		"a IN (",
+		"a BETWEEN 1",
+		strings.Repeat("x = 1 AND ", 200) + "y = 2",
+	} {
 		f.Add(s)
 	}
-
 	f.Fuzz(func(t *testing.T, input string) {
-		defer func() {
-			if r := recover(); r != nil {
-				t.Fatalf("splitOnAnd panicked on %q: %v", input, r)
+		preds, err := parseFilter(input)
+		if err != nil {
+			return
+		}
+		for _, p := range preds {
+			if p.field == "" || p.op == "" || len(p.values) == 0 {
+				t.Fatalf("malformed predicate %+v from %q", p, input)
 			}
-		}()
-		parts := splitOnAnd(input)
-		if len(parts) == 0 {
-			t.Fatalf("splitOnAnd returned empty slice for input %q", input)
 		}
 	})
 }

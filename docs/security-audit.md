@@ -190,7 +190,7 @@ The accept-list gate (`.github/scripts/check_gosec.py`) parses this document and
 
 ## Deprecated: basic auth
 
-`--auth=basic` is **deprecated as of v1.2** and will be removed in v2.0.
+`--auth=basic` is **deprecated as of v1.2** and will be removed in v3.0.
 
 Reasons:
 - The password hash is plain SHA-256 with no salt or KDF — weak by 2026
@@ -213,10 +213,10 @@ Migration paths:
 A boot-time deprecation warning is emitted when `--auth=basic` is in use:
 
 ```
-WARN  DEPRECATED: --auth=basic will be removed in v2.0. Migrate to ...
+WARN  DEPRECATED: --auth=basic will be removed in v3.0. Migrate to ...
 ```
 
-The flag continues to work in all v1.x releases.
+The flag continues to work in all v2.x releases.
 
 ## Sign-off
 

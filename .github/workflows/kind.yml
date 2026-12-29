@@ -32,7 +32,7 @@ jobs:
 
       - uses: actions/setup-go@40f1582b2485089dde7abd97c1529aa768e1baff # v5.6.0
         with:
-          go-version: "1.26.6"
+          go-version: "1.26.12"
           cache: true
 
       - name: build server image
@@ -75,7 +75,10 @@ jobs:
       - name: create LiteMLflow CR
         run: |
           kubectl apply -f operator/config/samples/litemlflow_v1alpha1_litemlflow.yaml
-          kubectl wait --for=condition=ready pod -l app.kubernetes.io/name=litemlflow --timeout=180s
+          # `kubectl wait pod -l ...` fails at once when nothing matches yet, so
+          # first wait for the operator to create the StatefulSet.
+          kubectl wait --for=create statefulset/lmf-sample --timeout=90s
+          kubectl rollout status statefulset/lmf-sample --timeout=180s
 
       - name: smoke /healthz inside the cluster
         run: |

@@ -123,3 +123,31 @@ func TestDownsampleLTTB_EmptyAndSingle(t *testing.T) {
 		t.Errorf("single: want 1, got %d", len(got2))
 	}
 }
+
+func TestDownsampleLTTB_NoDuplicatesAndSameTimestamp(t *testing.T) {
+	t.Parallel()
+	for _, sameTS := range []bool{false, true} {
+		pts := make([]model.Metric, 500)
+		for i := range pts {
+			pts[i] = model.Metric{Step: int64(i), Timestamp: int64(i)}
+			if sameTS {
+				pts[i].Timestamp = 7
+			}
+		}
+		pts[333].Value = 100 // a lone spike must survive
+		out := store.DownsampleLTTB(pts, 20)
+		if len(out) != 20 {
+			t.Fatalf("sameTS=%v: %d points", sameTS, len(out))
+		}
+		spike := false
+		for i, p := range out {
+			spike = spike || p.Value == 100
+			if i > 0 && p.Step <= out[i-1].Step {
+				t.Errorf("sameTS=%v: step %d repeated or out of order", sameTS, p.Step)
+			}
+		}
+		if !spike {
+			t.Errorf("sameTS=%v: spike lost", sameTS)
+		}
+	}
+}

@@ -69,6 +69,8 @@ func (h *Handler) Mount(r chi.Router) {
 	r.Post("/api/v1/traces", h.IngestTraces)
 	r.Get("/api/v1/runs/{runID}/traces", h.GetRunTraces)
 	r.Get("/api/v1/runs/{runID}/data", h.GetRunData)
+	r.Get("/api/v1/traces", h.ListTraces)
+	r.Get("/api/v1/traces/{traceID}", h.GetTrace)
 	r.Post("/v1/traces", h.IngestOTLP)
 
 	// Prompts
@@ -318,99 +320,10 @@ type globalSearchResp struct {
 func (h *Handler) GlobalSearch(w http.ResponseWriter, r *http.Request) {
 	q := strings.TrimSpace(r.URL.Query().Get("q"))
 	kind := strings.ToLower(r.URL.Query().Get("kind"))
-	if kind == "" {
-		kind = "all"
-	}
-
-	ws := r.Header.Get("X-LiteMLflow-Workspace")
-	if ws == "" {
-		ws = "default"
-	}
+	ws := workspaceFromReq(r)
 
 	ctx := r.Context()
-	var items []searchResultItem
-
-	// --- experiments ---
-	if kind == "all" || kind == "experiments" {
-		filter := ""
-		if q != "" {
-			filter = "name LIKE '%" + strings.ReplaceAll(q, "'", "''") + "%'"
-		}
-		res, err := h.Store.SearchExperiments(ctx, store.SearchOptions{
-			Filter:         filter,
-			MaxResults:     4,
-			LifecycleStage: "active",
-			WorkspaceID:    ws,
-		})
-		if err == nil {
-			for _, e := range res.Items {
-				items = append(items, searchResultItem{
-					Kind: "experiment",
-					ID:   strconv.FormatInt(e.ID, 10),
-					Name: e.Name,
-					URL:  "#/experiments/" + strconv.FormatInt(e.ID, 10),
-				})
-			}
-		}
-	}
-
-	// --- runs ---
-	if kind == "all" || kind == "runs" {
-		runs, err := h.Store.SearchRunsByName(ctx, ws, q, 4)
-		if err == nil {
-			for _, run := range runs {
-				items = append(items, searchResultItem{
-					Kind:         "run",
-					ID:           run.ID,
-					Name:         run.Name,
-					SubTitle:     "exp " + strconv.FormatInt(run.ExperimentID, 10),
-					Status:       run.Status,
-					URL:          "#/experiments/" + strconv.FormatInt(run.ExperimentID, 10) + "/runs/" + run.ID,
-					ExperimentID: strconv.FormatInt(run.ExperimentID, 10),
-				})
-			}
-		}
-	}
-
-	// --- prompts ---
-	// Prompts don't have a list-all endpoint in the store yet; we probe
-	// localStorage-known names client-side. Server returns 0 items for prompts
-	// unless the kind is explicitly "prompts", in which case we fall through to
-	// a best-effort attempt using known names passed in `names` query param.
-	if kind == "prompts" {
-		names := strings.Split(r.URL.Query().Get("names"), ",")
-		ql := strings.ToLower(q)
-		for _, name := range names {
-			name = strings.TrimSpace(name)
-			if name == "" {
-				continue
-			}
-			if ql != "" && !strings.Contains(strings.ToLower(name), ql) {
-				continue
-			}
-			p, err := h.Store.GetLatestPrompt(ctx, ws, name)
-			if err != nil {
-				continue
-			}
-			items = append(items, searchResultItem{
-				Kind: "prompt",
-				ID:   name,
-				Name: p.Name,
-				URL:  "#/prompts/" + name,
-			})
-			if len(items) >= 2 {
-				break
-			}
-		}
-	}
-
-	// Cap total at 10.
-	if len(items) > 10 {
-		items = items[:10]
-	}
-	if items == nil {
-		items = []searchResultItem{}
-	}
+	items := h.localSearch(ctx, ws, q, kind, searchLimits{experiments: 4, runs: 4, prompts: 2})
 
 	// v1.3 — federated fan-out when ?federated=1 is passed. Local results
 	// are tagged with our own instance name so the UI can render origin
@@ -517,6 +430,7 @@ func (h *Handler) IngestTraces(w http.ResponseWriter, r *http.Request) {
 			TraceID:        traceID,
 			ParentID:       s.ParentID,
 			RunID:          s.RunID,
+			WorkspaceID:    workspaceFromReq(r),
 			Name:           s.Name,
 			Kind:           s.Kind,
 			StartTimeNS:    s.StartTimeNS,
@@ -548,11 +462,7 @@ func (h *Handler) GetRunTraces(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
-	out := make([]spanDTO, 0, len(spans))
-	for _, s := range spans {
-		out = append(out, spanToDTO(s))
-	}
-	writeJSON(w, map[string]any{"spans": out})
+	writeJSON(w, map[string]any{"spans": spansSlice(spans)})
 }
 
 // GetRunData returns a unified bundle of run + metrics + params + tags + spans.
@@ -566,20 +476,14 @@ func (h *Handler) GetRunData(w http.ResponseWriter, r *http.Request) {
 
 	// v1.5 stable: ?as_of=<unix_ms> reconstructs run + tags + latest-metrics
 	// at the given timestamp. Spans and params are returned unfiltered for now.
-	var asOf int64
-	if v := r.URL.Query().Get("as_of"); v != "" {
-		ts, err := strconv.ParseInt(v, 10, 64)
-		if err != nil || ts <= 0 {
-			writeError(w, http.StatusBadRequest, codeInvalidParameter,
-				"as_of must be positive unix milliseconds")
-			return
-		}
-		asOf = ts
+	asOf, err := parseAsOf(r)
+	if err != nil {
+		writeBadRequest(w, err)
+		return
 	}
 
 	var run *model.Run
 	var tags []model.KV
-	var err error
 	if asOf > 0 {
 		run, tags, err = h.Store.GetRunAsOfInWorkspace(r.Context(), runID, workspaceFromReq(r), asOf)
 	} else {
@@ -628,6 +532,8 @@ func (h *Handler) GetRunData(w http.ResponseWriter, r *http.Request) {
 		"artifact_uri":    run.ArtifactURI,
 		"lifecycle_stage": run.LifecycleStage,
 		"kind":            run.Kind,
+		"user_id":         run.UserID,
+		"parent_run_id":   run.ParentRunID,
 		"metrics":         metrics,
 		"params":          params,
 		"tags":            tags,
@@ -661,154 +567,6 @@ func spanToDTO(s model.Span) spanDTO {
 		dto.Events = ev
 	}
 	return dto
-}
-
-// IngestOTLP accepts OpenTelemetry trace data in OTLP/JSON format.
-//
-// We support the resourceSpans → scopeSpans → spans hierarchy and map
-// OTel attributes to our schema. v0.1 is a minimal implementation: gRPC OTLP
-// and the full OTel attribute-value variants land in v0.2.
-func (h *Handler) IngestOTLP(w http.ResponseWriter, r *http.Request) {
-	var req struct {
-		ResourceSpans []struct {
-			Resource struct {
-				Attributes []otlpKV `json:"attributes"`
-			} `json:"resource"`
-			ScopeSpans []struct {
-				Spans []struct {
-					TraceID           string   `json:"traceId"`
-					SpanID            string   `json:"spanId"`
-					ParentSpanID      string   `json:"parentSpanId,omitempty"`
-					Name              string   `json:"name"`
-					Kind              int      `json:"kind"`
-					StartTimeUnixNano string   `json:"startTimeUnixNano"`
-					EndTimeUnixNano   string   `json:"endTimeUnixNano"`
-					Attributes        []otlpKV `json:"attributes"`
-					Status            struct {
-						Code    int    `json:"code"`
-						Message string `json:"message"`
-					} `json:"status"`
-				} `json:"spans"`
-			} `json:"scopeSpans"`
-		} `json:"resourceSpans"`
-	}
-	if err := decodeJSON(r, &req); err != nil {
-		writeBadRequest(w, err)
-		return
-	}
-	var spans []model.Span
-	for _, rs := range req.ResourceSpans {
-		runID := otlpAttr(rs.Resource.Attributes, "litemlflow.run_id")
-		for _, ss := range rs.ScopeSpans {
-			for _, sp := range ss.Spans {
-				start := parseUnixNano(sp.StartTimeUnixNano)
-				end := parseUnixNanoPtr(sp.EndTimeUnixNano)
-				attrMap := otlpAttrMap(sp.Attributes)
-				attrJSON, _ := jsonOrEmpty(attrMap)
-				spans = append(spans, model.Span{
-					ID:             sp.SpanID,
-					TraceID:        sp.TraceID,
-					ParentID:       sp.ParentSpanID,
-					RunID:          runID,
-					Name:           sp.Name,
-					Kind:           otlpKindToString(sp.Kind),
-					StartTimeNS:    start,
-					EndTimeNS:      end,
-					AttributesJSON: attrJSON,
-					StatusCode:     otlpStatusToString(sp.Status.Code),
-					StatusMessage:  sp.Status.Message,
-				})
-			}
-		}
-	}
-	if !h.ensureSpanRunsInWorkspace(w, r, spans) {
-		return
-	}
-	if err := h.Store.InsertSpans(r.Context(), spans); err != nil {
-		writeStoreErr(w, err)
-		return
-	}
-	// OTLP partialSuccess shape.
-	writeJSON(w, map[string]any{"partialSuccess": map[string]int{"rejectedSpans": 0}})
-}
-
-type otlpKV struct {
-	Key   string `json:"key"`
-	Value struct {
-		StringValue string  `json:"stringValue,omitempty"`
-		IntValue    string  `json:"intValue,omitempty"`
-		DoubleValue float64 `json:"doubleValue,omitempty"`
-		BoolValue   *bool   `json:"boolValue,omitempty"`
-	} `json:"value"`
-}
-
-func otlpAttrMap(in []otlpKV) map[string]any {
-	out := make(map[string]any, len(in))
-	for _, kv := range in {
-		switch {
-		case kv.Value.StringValue != "":
-			out[kv.Key] = kv.Value.StringValue
-		case kv.Value.IntValue != "":
-			n, _ := strconv.ParseInt(kv.Value.IntValue, 10, 64)
-			out[kv.Key] = n
-		case kv.Value.BoolValue != nil:
-			out[kv.Key] = *kv.Value.BoolValue
-		default:
-			out[kv.Key] = kv.Value.DoubleValue
-		}
-	}
-	return out
-}
-
-func otlpAttr(in []otlpKV, key string) string {
-	for _, kv := range in {
-		if kv.Key == key && kv.Value.StringValue != "" {
-			return kv.Value.StringValue
-		}
-	}
-	return ""
-}
-
-func otlpKindToString(k int) string {
-	// 1=INTERNAL, 2=SERVER, 3=CLIENT, 4=PRODUCER, 5=CONSUMER
-	switch k {
-	case 1:
-		return "INTERNAL"
-	case 2:
-		return "SERVER"
-	case 3:
-		return "CLIENT"
-	case 4:
-		return "PRODUCER"
-	case 5:
-		return "CONSUMER"
-	default:
-		return ""
-	}
-}
-
-func otlpStatusToString(c int) string {
-	switch c {
-	case 1:
-		return "OK"
-	case 2:
-		return "ERROR"
-	default:
-		return "UNSET"
-	}
-}
-
-func parseUnixNano(s string) int64 {
-	n, _ := strconv.ParseInt(s, 10, 64)
-	return n
-}
-
-func parseUnixNanoPtr(s string) *int64 {
-	if s == "" || s == "0" {
-		return nil
-	}
-	n, _ := strconv.ParseInt(s, 10, 64)
-	return &n
 }
 
 // ---- prompts ----------------------------------------------------------------
@@ -916,7 +674,7 @@ func (h *Handler) SetPromptAlias(w http.ResponseWriter, r *http.Request) {
 // GetPromptByAlias handles GET /api/v1/prompts/{name}/aliases/{alias}.
 func (h *Handler) GetPromptByAlias(w http.ResponseWriter, r *http.Request) {
 	name := nameParam(r)
-	alias := chi.URLParam(r, "alias")
+	alias := pathParam(r, "alias")
 	p, err := h.Store.GetPromptByAlias(r.Context(), workspaceFromReq(r), name, alias)
 	if err != nil {
 		writeStoreErr(w, err)
@@ -1332,12 +1090,15 @@ func jsonOrEmpty(v any) (string, error) {
 	return string(b), nil
 }
 
-// nameParam returns the decoded {name} route parameter. chi matches against
+// nameParam returns the decoded {name} route parameter.
+func nameParam(r *http.Request) string { return pathParam(r, "name") }
+
+// pathParam returns a decoded route parameter. chi matches against
 // r.URL.RawPath when the client escaped reserved characters, so a prompt or
 // dataset named "team/summarizer" arrives as "team%2Fsummarizer" and would
 // never match the stored name without unescaping.
-func nameParam(r *http.Request) string {
-	name := chi.URLParam(r, "name")
+func pathParam(r *http.Request, key string) string {
+	name := chi.URLParam(r, key)
 	if r.URL.RawPath == "" {
 		return name
 	}

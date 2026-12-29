@@ -168,7 +168,10 @@ type deleteRegisteredModelReq struct {
 // accept both shapes: try JSON body first, then fall back to query string.
 func (h *Handler) DeleteRegisteredModel(w http.ResponseWriter, r *http.Request) {
 	var req deleteRegisteredModelReq
-	_ = decodeJSON(r, &req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err)
+		return
+	}
 	if req.Name == "" {
 		req.Name = r.URL.Query().Get("name")
 	}
@@ -197,7 +200,10 @@ type searchRegisteredModelsResp struct {
 // SearchRegisteredModels handles POST/GET /api/2.0/mlflow/registered-models/search.
 func (h *Handler) SearchRegisteredModels(w http.ResponseWriter, r *http.Request) {
 	var req searchRegisteredModelsReq
-	_ = decodeJSON(r, &req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err)
+		return
+	}
 	// Accept query string fallback for GET.
 	if req.Filter == "" {
 		req.Filter = r.URL.Query().Get("filter")
@@ -240,9 +246,15 @@ type getLatestVersionsResp struct {
 // GetLatestModelVersions handles POST/GET .../registered-models/get-latest-versions.
 func (h *Handler) GetLatestModelVersions(w http.ResponseWriter, r *http.Request) {
 	var req getLatestVersionsReq
-	_ = decodeJSON(r, &req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err)
+		return
+	}
 	if req.Name == "" {
 		req.Name = r.URL.Query().Get("name")
+	}
+	if len(req.Stages) == 0 {
+		req.Stages = r.URL.Query()["stages"]
 	}
 	if req.Name == "" {
 		writeError(w, http.StatusBadRequest, "INVALID_PARAMETER_VALUE", "name is required")
@@ -346,7 +358,10 @@ func (h *Handler) DeleteModelAlias(w http.ResponseWriter, r *http.Request) {
 		Name  string `json:"name"`
 		Alias string `json:"alias"`
 	}
-	_ = decodeJSON(r, &req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err)
+		return
+	}
 	name, alias := req.Name, req.Alias
 	if name == "" {
 		name = r.URL.Query().Get("name")
@@ -513,7 +528,10 @@ type deleteModelVersionReq struct {
 // body for backwards compatibility.
 func (h *Handler) DeleteModelVersion(w http.ResponseWriter, r *http.Request) {
 	var req deleteModelVersionReq
-	_ = decodeJSON(r, &req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err)
+		return
+	}
 	if req.Name == "" {
 		req.Name = r.URL.Query().Get("name")
 	}
@@ -550,7 +568,10 @@ type searchModelVersionsResp struct {
 // SearchModelVersions handles POST/GET /api/2.0/mlflow/model-versions/search.
 func (h *Handler) SearchModelVersions(w http.ResponseWriter, r *http.Request) {
 	var req searchModelVersionsReq
-	_ = decodeJSON(r, &req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err)
+		return
+	}
 	if req.Filter == "" {
 		req.Filter = r.URL.Query().Get("filter")
 	}

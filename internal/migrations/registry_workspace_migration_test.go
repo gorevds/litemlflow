@@ -26,14 +26,12 @@ func TestMigration015PreservesRegistryAndPromptData(t *testing.T) {
 	}
 	defer db.Close()
 
-	// Bring the schema up, then force-roll-back the latest migration (015) so
+	// Bring the schema up, then force-roll-back past migration 015 so
 	// we are on the pre-015 (global) registry/prompts schema to seed legacy data.
 	if err := migrations.Apply(ctx, db); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	if err := migrations.RollbackForce(ctx, db); err != nil {
-		t.Fatalf("rollback to pre-015: %v", err)
-	}
+	rollbackTo(t, db, 14)
 
 	// Seed legacy (un-scoped) rows.
 	seed := []string{
@@ -108,9 +106,7 @@ func TestMigration015DropsOrphanedRegistryRows(t *testing.T) {
 	if err := migrations.Apply(ctx, db); err != nil {
 		t.Fatalf("apply: %v", err)
 	}
-	if err := migrations.RollbackForce(ctx, db); err != nil {
-		t.Fatalf("rollback to pre-015: %v", err)
-	}
+	rollbackTo(t, db, 14)
 
 	// Seed a valid chain plus orphan child rows (parents missing). Orphans can
 	// only be inserted with FK enforcement off — mirrors how the prod data got

@@ -7,7 +7,6 @@ probe parser and input-processing code paths that accept untrusted data.
 
 | File | Functions fuzzed | What they parse |
 |---|---|---|
-| `internal/store/sqlite_fuzz_test.go` | `FuzzParseRunPredicate`, `FuzzParseRunFilter`, `FuzzParseExperimentFilter`, `FuzzSplitOnAnd` | MLflow filter expression language (the text fed to `SearchRuns` / `SearchExperiments`) |
 | `internal/auth/oidc_fuzz_test.go` | `FuzzVerifyIDToken`, `FuzzVerifyIDToken_SignatureCorruption` | JWT / OIDC ID-token validation |
 | `internal/api/native/otlp_fuzz_test.go` | `FuzzIngestOTLP`, `FuzzIngestTraces` | OTLP/JSON and native trace HTTP bodies |
 
@@ -37,10 +36,9 @@ This runs each fuzzer for 20 seconds — enough to catch obvious crashes without
 blocking CI for minutes. Equivalent to:
 
 ```bash
-go test -fuzz='^FuzzParseRunPredicate$'     -fuzztime=20s ./internal/store/
+go test -fuzz='^FuzzParseFilter$'     -fuzztime=20s ./internal/store/
 go test -fuzz='^FuzzParseRunFilter$'        -fuzztime=20s ./internal/store/
 go test -fuzz='^FuzzParseExperimentFilter$' -fuzztime=20s ./internal/store/
-go test -fuzz='^FuzzSplitOnAnd$'            -fuzztime=20s ./internal/store/
 go test -fuzz='^FuzzVerifyIDToken$'         -fuzztime=20s ./internal/auth/
 go test -fuzz='^FuzzVerifyIDToken_SignatureCorruption$' -fuzztime=20s ./internal/auth/
 go test -fuzz='^FuzzIngestOTLP$'            -fuzztime=20s ./internal/api/native/
@@ -52,7 +50,7 @@ go test -fuzz='^FuzzIngestTraces$'          -fuzztime=20s ./internal/api/native/
 Pick a specific fuzzer and run for several minutes:
 
 ```bash
-go test -fuzz='^FuzzParseRunPredicate$' -fuzztime=10m ./internal/store/
+go test -fuzz='^FuzzParseFilter$' -fuzztime=10m ./internal/store/
 ```
 
 When the fuzzer finds an interesting new input, it saves it to a seed file
@@ -62,7 +60,7 @@ replay the same inputs and CI can catch regressions.
 ### Running a specific seed file
 
 ```bash
-go test -run='FuzzParseRunPredicate/corpus_filename' ./internal/store/
+go test -run='FuzzParseFilter/corpus_filename' ./internal/store/
 ```
 
 ## Understanding the oracles

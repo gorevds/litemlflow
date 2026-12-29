@@ -32,9 +32,11 @@ func TestRollbackRefusesNonEmpty(t *testing.T) {
 		t.Fatalf("apply: %v", err)
 	}
 
-	// Seed enough rows for the latest migration's DOWN to actually drop.
+	rollbackTo(t, db, 15)
+
+	// Seed enough rows for the migration's DOWN to actually drop.
 	//
-	// 015 is the latest migration; its DOWN drops the workspace-scoped
+	// 015's DOWN drops the workspace-scoped
 	// prompt_aliases table first (prompt_aliases has an FK to prompts), so we
 	// seed a prompt row then an alias row — enough for the guard to fire and
 	// name "prompt_aliases".
@@ -67,6 +69,24 @@ func TestRollbackRefusesNonEmpty(t *testing.T) {
 	// RollbackForce must succeed.
 	if err := migrations.RollbackForce(ctx, db); err != nil {
 		t.Fatalf("force rollback should succeed, got %v", err)
+	}
+}
+
+// rollbackTo force-rolls back until the schema is at version.
+func rollbackTo(t *testing.T, db *sql.DB, version int) {
+	t.Helper()
+	ctx := context.Background()
+	for {
+		cur, err := migrations.CurrentVersion(ctx, db)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if cur <= version {
+			return
+		}
+		if err := migrations.RollbackForce(ctx, db); err != nil {
+			t.Fatalf("rollback from %d: %v", cur, err)
+		}
 	}
 }
 

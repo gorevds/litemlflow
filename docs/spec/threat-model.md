@@ -52,7 +52,7 @@ Default deployment assumes a trusted network. Exposing to the open internet is s
 
 ### Elevation of privilege
 - **Arbitrary file read via artifact path**: same path-traversal mitigation as above.
-- **SQL injection**: every query uses parameter binding; no string concatenation. The filter/predicate parsers (`parseRunFilter`, `parseRunPredicate`, `parseExperimentFilter`) are continuously exercised by Go native fuzz tests (`FuzzParseRunPredicate`, `FuzzParseRunFilter`, `FuzzParseExperimentFilter`) that assert the generated SQL never contains a bare single-quote character outside `?` placeholders — see `docs/contributing-fuzz.md`.
+- **SQL injection**: every query uses parameter binding; no string concatenation. The filter/predicate parsers (`parseFilter`, `parseRunFilter`, `parseExperimentFilter`) are continuously exercised by Go native fuzz tests (`FuzzParseFilter`, `FuzzParseRunFilter`, `FuzzParseExperimentFilter`) that assert the generated SQL never contains a bare single-quote character outside `?` placeholders — see `docs/contributing-fuzz.md`.
 - **Plugin escape**: plugins are subprocesses with restricted capabilities and no access to the SQLite file directly.
 
 ## What is *not* protected by v0.1

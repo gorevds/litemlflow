@@ -69,23 +69,6 @@ CREATE TABLE tags (
     FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
 );
 
-CREATE TABLE traces (
-    id              TEXT PRIMARY KEY,
-    trace_id        TEXT NOT NULL,
-    parent_id       TEXT,
-    run_id          TEXT,
-    name            TEXT NOT NULL,
-    span_kind       TEXT,
-    start_time      INTEGER NOT NULL,
-    end_time        INTEGER,
-    attributes_json TEXT,
-    events_json     TEXT,
-    status_code     TEXT,
-    status_message  TEXT,
-    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE,
-    FOREIGN KEY (parent_id) REFERENCES traces(id) ON DELETE CASCADE
-);
-
 CREATE TABLE evals (
     run_id          TEXT PRIMARY KEY,
     target_run_ids  TEXT NOT NULL,
@@ -349,17 +332,29 @@ CREATE TABLE "model_aliases" (
     FOREIGN KEY (workspace_id, name, version) REFERENCES "model_versions"(workspace_id, name, version) ON DELETE CASCADE
 );
 
+CREATE TABLE "traces" (
+    id              TEXT PRIMARY KEY,
+    trace_id        TEXT NOT NULL,
+    parent_id       TEXT,
+    run_id          TEXT,
+    workspace_id    TEXT NOT NULL DEFAULT 'default'
+        REFERENCES workspaces(id) ON DELETE CASCADE,
+    name            TEXT NOT NULL,
+    span_kind       TEXT,
+    start_time      INTEGER NOT NULL,
+    end_time        INTEGER,
+    attributes_json TEXT,
+    events_json     TEXT,
+    status_code     TEXT,
+    status_message  TEXT,
+    FOREIGN KEY (run_id) REFERENCES runs(id) ON DELETE CASCADE
+);
+
 CREATE INDEX idx_runs_experiment_status ON runs(experiment_id, status, start_time DESC);
 
 CREATE INDEX idx_runs_lifecycle ON runs(lifecycle_stage);
 
 CREATE INDEX idx_metrics_run_key ON metrics(run_id, key, step);
-
-CREATE INDEX idx_traces_run ON traces(run_id);
-
-CREATE INDEX idx_traces_parent ON traces(parent_id);
-
-CREATE INDEX idx_traces_trace ON traces(trace_id);
 
 CREATE INDEX idx_sessions_expires ON sessions(expires_at);
 
@@ -395,6 +390,12 @@ CREATE INDEX idx_prompts_hash ON prompts(workspace_id, name, content_hash);
 CREATE INDEX idx_mv_run ON model_versions(run_id);
 
 CREATE INDEX idx_mv_stage ON model_versions(current_stage);
+
+CREATE INDEX idx_traces_run ON traces(run_id);
+
+CREATE INDEX idx_traces_trace ON traces(trace_id);
+
+CREATE INDEX idx_traces_ws_start ON traces(workspace_id, start_time);
 
 CREATE TRIGGER trg_metrics_latest_ai
 AFTER INSERT ON metrics

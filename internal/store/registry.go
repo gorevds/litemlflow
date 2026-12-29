@@ -217,7 +217,7 @@ func (s *SQLiteStore) DeleteRegisteredModel(ctx context.Context, workspaceID, na
 }
 
 // SearchRegisteredModels lists models matching a simple filter.
-// Supported filters: empty, `name LIKE '...'`, `name = '...'`, `tags.X = '...'`.
+// See filter.go for the supported filter syntax.
 func (s *SQLiteStore) SearchRegisteredModels(ctx context.Context, workspaceID, filter string, maxResults int, pageToken string) (SearchResult[*model.RegisteredModel], error) {
 	if workspaceID == "" {
 		workspaceID = "default"
@@ -358,68 +358,6 @@ func (s *SQLiteStore) loadRegisteredModelAliases(ctx context.Context, workspaceI
 		}
 	}
 	return nil
-}
-
-// parseRegistryFilter handles:
-//
-//	name = 'foo'
-//	name LIKE 'foo%'
-//	tags.X = 'value'
-//
-// MLflow 3.x auto-appends `AND tag.\`mlflow.prompt.is_prompt\` != 'true'` to
-// every search to exclude its "prompt" objects from the registry result. We
-// don't store prompts as registered models, so that condition is always
-// satisfied; strip it before parsing so we don't have to support AND + tag.X
-// + != + backticks.
-func parseRegistryFilter(workspaceID, f string) (string, []any, error) {
-	f = stripPromptExclusion(f)
-	// tags.X = 'value'
-	if strings.HasPrefix(strings.ToLower(f), "tags.") {
-		idx := strings.Index(f, "=")
-		if idx < 0 {
-			return "", nil, invalidFilter("unsupported registry filter %q", f)
-		}
-		key := strings.TrimSpace(f[5:idx])
-		val := strings.TrimSpace(f[idx+1:])
-		val = strings.Trim(val, "'\"")
-		return `name IN (SELECT name FROM registered_model_tags WHERE workspace_id = ? AND key = ? AND value = ?)`, []any{workspaceID, key, val}, nil
-	}
-	parts := strings.Fields(f)
-	if len(parts) >= 3 && strings.ToLower(parts[0]) == "name" {
-		op := strings.ToUpper(parts[1])
-		if op != "=" && op != "LIKE" {
-			return "", nil, invalidFilter("unsupported operator %q in registry filter", parts[1])
-		}
-		val := strings.TrimSpace(strings.Join(parts[2:], " "))
-		val = strings.Trim(val, "'\"")
-		return "name " + op + " ?", []any{val}, nil
-	}
-	return "", nil, invalidFilter("unsupported registry filter %q (supports: name = / name LIKE / tags.X = '...')", f)
-}
-
-// stripPromptExclusion removes the "AND tag.`mlflow.prompt.is_prompt` != 'true'"
-// clause that MLflow 3.x clients append to every registry search. Returns the
-// remainder of the filter (or empty string if that was the only clause).
-//
-// We use a tolerant scan rather than a strict regex because MLflow may shift
-// quoting (single vs double, with/without backticks). The pattern we look for:
-// "AND" + something containing "mlflow.prompt.is_prompt" + comparison + value.
-func stripPromptExclusion(f string) string {
-	upper := strings.ToUpper(f)
-	idx := strings.Index(upper, " AND ")
-	if idx < 0 {
-		// Possibly the entire filter is just the prompt-exclusion (when MLflow
-		// is asked for "everything"). Handle that, too.
-		if strings.Contains(strings.ToLower(f), "mlflow.prompt.is_prompt") {
-			return ""
-		}
-		return f
-	}
-	tail := f[idx+5:]
-	if strings.Contains(strings.ToLower(tail), "mlflow.prompt.is_prompt") {
-		return strings.TrimSpace(f[:idx])
-	}
-	return f
 }
 
 // GetLatestModelVersions returns the highest-versioned model version per stage.
@@ -695,7 +633,7 @@ func (s *SQLiteStore) DeleteModelVersion(ctx context.Context, workspaceID, name 
 }
 
 // SearchModelVersions lists versions matching a simple filter.
-// Supported filters: empty, `name = '...'`, `tags.X = '...'`.
+// See filter.go for the supported filter syntax.
 func (s *SQLiteStore) SearchModelVersions(ctx context.Context, workspaceID, filter string, maxResults int, pageToken string) (SearchResult[*model.ModelVersion], error) {
 	if workspaceID == "" {
 		workspaceID = "default"
@@ -769,42 +707,9 @@ func (s *SQLiteStore) SearchModelVersions(ctx context.Context, workspaceID, filt
 	return SearchResult[*model.ModelVersion]{Items: out, NextPageToken: token}, nil
 }
 
-func parseModelVersionFilter(workspaceID, f string) (string, []any, error) {
-	f = stripPromptExclusion(f)
-	// tags.X = 'value'
-	if strings.HasPrefix(strings.ToLower(f), "tags.") {
-		idx := strings.Index(f, "=")
-		if idx < 0 {
-			return "", nil, invalidFilter("unsupported model version filter %q", f)
-		}
-		key := strings.TrimSpace(f[5:idx])
-		val := strings.TrimSpace(f[idx+1:])
-		val = strings.Trim(val, "'\"")
-		return `(name, version) IN (SELECT name, version FROM model_version_tags WHERE workspace_id = ? AND key = ? AND value = ?)`, []any{workspaceID, key, val}, nil
-	}
-	// run_id = 'value'
-	if strings.HasPrefix(strings.ToLower(f), "run_id") {
-		parts := strings.Fields(f)
-		if len(parts) >= 3 && strings.ToUpper(parts[1]) == "=" {
-			val := strings.Trim(strings.Join(parts[2:], " "), "'\"")
-			return "run_id = ?", []any{val}, nil
-		}
-	}
-	parts := strings.Fields(f)
-	if len(parts) >= 3 && strings.ToLower(parts[0]) == "name" {
-		op := strings.ToUpper(parts[1])
-		if op != "=" && op != "LIKE" {
-			return "", nil, invalidFilter("unsupported operator %q in model version filter", parts[1])
-		}
-		val := strings.TrimSpace(strings.Join(parts[2:], " "))
-		val = strings.Trim(val, "'\"")
-		return "name " + op + " ?", []any{val}, nil
-	}
-	return "", nil, invalidFilter("unsupported model version filter %q (supports: name = / tags.X = / run_id = '...')", f)
-}
-
 // TransitionModelStage sets the stage of a model version.
-// If archiveExisting is true, existing Production versions are moved to Archived.
+// If archiveExisting is true, other versions already in the target stage
+// (Staging or Production) are moved to Archived.
 func (s *SQLiteStore) TransitionModelStage(ctx context.Context, workspaceID, name string, version int64, stage string, archiveExisting bool) (*model.ModelVersion, error) {
 	if workspaceID == "" {
 		workspaceID = "default"
@@ -821,11 +726,14 @@ func (s *SQLiteStore) TransitionModelStage(ctx context.Context, workspaceID, nam
 	defer func() { _ = tx.Rollback() }()
 
 	// Archive existing versions in the target stage when requested.
-	if archiveExisting && stage == model.StageProduction {
+	if archiveExisting {
+		if stage != model.StageProduction && stage != model.StageStaging {
+			return nil, fmt.Errorf("%w: archive_existing_versions applies only to Staging and Production", ErrInvalidStage)
+		}
 		_, err := tx.ExecContext(ctx, `
 			UPDATE model_versions SET current_stage = 'Archived', last_update_time = ?
-			WHERE workspace_id = ? AND name = ? AND current_stage = 'Production' AND version != ?
-		`, now, workspaceID, name, version)
+			WHERE workspace_id = ? AND name = ? AND current_stage = ? AND version != ?
+		`, now, workspaceID, name, stage, version)
 		if err != nil {
 			return nil, fmt.Errorf("archive existing: %w", err)
 		}

@@ -172,3 +172,35 @@ func TestStartJanitor(t *testing.T) {
 	}
 	t.Error("janitor did not archive stale run within 2s")
 }
+
+// A run older than the threshold but still logging must be left alone.
+func TestJanitorKeepsActiveLongRuns(t *testing.T) {
+	ctx := context.Background()
+	st := openJanitorStore(t)
+	exp, err := st.CreateExperiment(ctx, &model.Experiment{Name: "long"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, now := time.Now().Add(-48*time.Hour).UnixMilli(), time.Now().UnixMilli()
+	for _, id := range []string{"metric", "span", "parent", "dead"} {
+		if err := st.CreateRun(ctx, &model.Run{ID: id, ExperimentID: exp, StartTime: old}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := st.LogMetric(ctx, "metric", model.Metric{Key: "loss", Value: 1, Timestamp: now}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.InsertSpans(ctx, []model.Span{{ID: "s", RunID: "span", Name: "x", StartTimeNS: now * 1e6}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.CreateRun(ctx, &model.Run{ID: "child", ExperimentID: exp, StartTime: now, ParentRunID: "parent"}); err != nil {
+		t.Fatal(err)
+	}
+	n, err := st.ArchiveStaleRuns(ctx, time.Now().Add(-24*time.Hour).UnixMilli())
+	if err != nil || n != 1 {
+		t.Fatalf("archived %d (%v), want only the dead run", n, err)
+	}
+	if r, _ := st.GetRun(ctx, "dead"); r.Status != model.StatusFailed {
+		t.Errorf("dead run: %s", r.Status)
+	}
+}

@@ -28,74 +28,47 @@ func DownsampleLTTB(points []model.Metric, target int) []model.Metric {
 		return points
 	}
 
-	out := make([]model.Metric, 0, target)
-
-	// Always include the first point.
-	out = append(out, points[0])
-
-	// The middle points are divided into (target - 2) buckets.
-	// Bucket boundaries are computed over the range [1, n-1).
-	bucketCount := target - 2
-	// Effective range of points to bucket: indices 1..n-2 (n-2 points total).
-	rangeLen := float64(n - 2)
-
-	prevPoint := points[0]
-
-	for i := 0; i < bucketCount; i++ {
-		// Current bucket bounds (indices into points, exclusive of first/last).
-		bucketStart := int(math.Floor(float64(i)*rangeLen/float64(bucketCount))) + 1
-		bucketEnd := int(math.Floor(float64(i+1)*rangeLen/float64(bucketCount))) + 1
-		if bucketEnd >= n-1 {
-			bucketEnd = n - 2
-		}
-
-		// Next bucket average (the "C" point in the triangle).
-		nextBucketStart := bucketEnd + 1
-		nextBucketEnd := int(math.Floor(float64(i+2)*rangeLen/float64(bucketCount))) + 1
-		if nextBucketEnd >= n-1 {
-			nextBucketEnd = n - 2
-		}
-
-		// Compute average of next bucket as a virtual point.
-		var avgX, avgY float64
-		count := 0
-		for j := nextBucketStart; j <= nextBucketEnd; j++ {
-			avgX += float64(points[j].Timestamp)
-			avgY += points[j].Value
-			count++
-		}
-		// If next bucket is empty (pathological slice), fall back to the last point.
-		if count == 0 {
-			avgX = float64(points[n-1].Timestamp)
-			avgY = points[n-1].Value
-		} else {
-			avgX /= float64(count)
-			avgY /= float64(count)
-		}
-
-		// Pick the point in the current bucket that forms the largest triangle
-		// with prevPoint (A) and avgNext (C).
-		aX := float64(prevPoint.Timestamp)
-		aY := prevPoint.Value
-
-		maxArea := -1.0
-		bestIdx := bucketStart
-		for j := bucketStart; j <= bucketEnd; j++ {
-			bX := float64(points[j].Timestamp)
-			bY := points[j].Value
-			// Triangle area = 0.5 * |det([B-A, C-A])|.
-			area := math.Abs((bX-aX)*(avgY-aY) - (avgX-aX)*(bY-aY))
-			if area > maxArea {
-				maxArea = area
-				bestIdx = j
-			}
-		}
-
-		out = append(out, points[bestIdx])
-		prevPoint = points[bestIdx]
+	// Steps are the x axis when every point shares one timestamp (e.g. a series
+	// backfilled in a single batch); otherwise all triangles have zero area.
+	x := func(m model.Metric) float64 { return float64(m.Timestamp) }
+	if points[0].Timestamp == points[n-1].Timestamp {
+		x = func(m model.Metric) float64 { return float64(m.Step) }
 	}
 
-	// Always include the last point.
-	out = append(out, points[n-1])
-	return out
+	out := make([]model.Metric, 0, target)
+	out = append(out, points[0])
+	prev := points[0]
+
+	// The interior points 1..n-2 are split into target-2 half-open buckets.
+	// n > target makes every bucket at least one point wide.
+	width := float64(n-2) / float64(target-2)
+	bound := func(i int) int { return int(math.Floor(float64(i)*width)) + 1 }
+	for i := 0; i < target-2; i++ {
+		start, end := bound(i), bound(i+1)
+		// Average of the next bucket; past the last one that is the end point.
+		nextEnd := min(bound(i+2), n)
+		var avgX, avgY float64
+		for _, p := range points[end:nextEnd] {
+			avgX += x(p)
+			avgY += p.Value
+		}
+		avgX /= float64(nextEnd - end)
+		avgY /= float64(nextEnd - end)
+
+		// Keep the point forming the largest triangle with the previously
+		// kept point and that average.
+		aX, aY := x(prev), prev.Value
+		maxArea := -1.0
+		best := start
+		for j := start; j < end; j++ {
+			area := math.Abs((x(points[j])-aX)*(avgY-aY) - (avgX-aX)*(points[j].Value-aY))
+			if area > maxArea {
+				maxArea = area
+				best = j
+			}
+		}
+		prev = points[best]
+		out = append(out, prev)
+	}
+	return append(out, points[n-1])
 }

@@ -149,6 +149,7 @@ type Span struct {
 	TraceID        string `json:"trace_id"`
 	ParentID       string `json:"parent_id,omitempty"`
 	RunID          string `json:"run_id,omitempty"`
+	WorkspaceID    string `json:"-"` // owner of a span without a run; runs imply theirs
 	Name           string `json:"name"`
 	Kind           string `json:"kind,omitempty"`
 	StartTimeNS    int64  `json:"start_time_ns"`

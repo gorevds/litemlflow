@@ -103,3 +103,10 @@ func (s *SQLiteStore) GarbageCollectSessions(ctx context.Context) (int, error) {
 	n, _ := res.RowsAffected()
 	return int(n), nil
 }
+
+// CountActiveSessions returns the number of unexpired sessions.
+func (s *SQLiteStore) CountActiveSessions(ctx context.Context) (int, error) {
+	var n int
+	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE expires_at >= ?`, time.Now().UnixMilli()).Scan(&n)
+	return n, err
+}

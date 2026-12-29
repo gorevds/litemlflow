@@ -117,7 +117,7 @@ func (NopStore) InsertSpans(context.Context, []model.Span) error { return nil }
 func (NopStore) GetSpansByRun(context.Context, string) ([]model.Span, error) {
 	return nil, nil
 }
-func (NopStore) GetSpansByTrace(context.Context, string) ([]model.Span, error) {
+func (NopStore) GetSpansByTrace(context.Context, string, string) ([]model.Span, error) {
 	return nil, nil
 }
 
@@ -316,3 +316,20 @@ func (NopStore) UpdatePeerStatus(context.Context, int64, string, string, int64) 
 // init pull-in to keep `fmt` used (silences linters in case future panics
 // move under build tags).
 var _ = fmt.Sprintf
+
+func (NopStore) CreateRunWithTags(context.Context, *model.Run, []model.KV) error {
+	panicNotImpl("CreateRunWithTags")
+	return nil
+}
+func (NopStore) GetRunsData(context.Context, []string) (map[string]*store.RunData, error) {
+	panicNotImpl("GetRunsData")
+	return nil, nil
+}
+func (NopStore) LogBatch(context.Context, string, store.RunBatch) error {
+	panicNotImpl("LogBatch")
+	return nil
+}
+func (NopStore) ListTraces(context.Context, store.TraceListOptions) (store.SearchResult[*store.TraceSummary], error) {
+	panicNotImpl("ListTraces")
+	return store.SearchResult[*store.TraceSummary]{}, nil
+}
