@@ -411,7 +411,7 @@ func parseRunFilter(f string) (string, []any, error) {
 		default:
 			col, numeric, ok := runAttrColumn(key)
 			if !ok {
-				return "", nil, invalidFilter("unsupported attribute %q", key)
+				return "", nil, invalidFilter("unsupported attribute %q (for a logged key write metrics.%s, params.%s or tags.%s)", key, key, key, key)
 			}
 			if numeric {
 				return numericCompare(col, p)

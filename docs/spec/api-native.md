@@ -59,6 +59,16 @@ PUT /api/v1/runs/{run_id}/note
 | `/readyz` | GET | readiness (DB reachable), returns `{ok: true}` or 503 |
 | `/version` | GET | `{version, commit, date}` |
 
+## Search filter grammar
+
+`filter` in the MLflow-compatible search endpoints accepts predicates joined with `AND`:
+
+- Fields: `metrics.`, `params.`, `tags.`, `attributes.` (runs); `name`, `tags.` (experiments and registry). Quote unusual keys: `` metrics.`val loss` `` or `metrics."val loss"`.
+- Operators: `=`, `!=`, `<`, `<=`, `>`, `>=`, `LIKE`, `ILIKE`, `IN (...)`, `NOT IN (...)`, `BETWEEN a AND b`.
+- String values take single or double quotes; double a quote inside to escape it: `'it''s'`.
+- Params compare as numbers when both sides are numeric for `<`, `<=`, `>`, `>=`.
+- `OR` and parentheses around predicates are not supported and return `INVALID_PARAMETER_VALUE`.
+
 ## Traces
 
 ```
@@ -82,12 +92,22 @@ POST /api/v1/traces
 }
 ```
 
-A trace can be ingested with or without a `run_id`. If absent, LiteMLflow auto-creates a Run with `run_kind='trace'` in a default experiment named `__traces__`.
+A trace can be ingested with or without a `run_id`. Without one its spans belong to the request's workspace and are found through the endpoints below.
 
 ```
 GET /api/v1/runs/{run_id}/traces
 ```
-Returns the spans for the given run as a tree.
+Returns the spans of the given run.
+
+```
+GET /api/v1/traces?q=agent&errors=1&max_results=50&page_token=...
+```
+Lists traces of the workspace, newest first. `q` matches span names (substring), `errors=1` keeps traces with at least one failed span. Response: `{"traces": [{trace_id, name, run_id, start_time_ns, end_time_ns, span_count, error_count}], "next_page_token": "..."}`.
+
+```
+GET /api/v1/traces/{trace_id}
+```
+Returns `{"trace_id": "...", "spans": [...]}` with attributes, events and status.
 
 ## Prompts
 
@@ -107,7 +127,8 @@ Returns the resolved version (auto-incremented) and `content_hash`. Identical co
 GET /api/v1/prompts/{name}                # latest
 GET /api/v1/prompts/{name}/versions       # list versions
 GET /api/v1/prompts/{name}/versions/{n}   # specific version
-GET /api/v1/prompts/{name}@{alias}        # alias resolution (e.g., @production)
+GET /api/v1/prompts/{name}/aliases        # every alias → version
+GET /api/v1/prompts/{name}/aliases/{alias} # the version an alias points at
 POST /api/v1/prompts/{name}/aliases       # set alias to version
 ```
 
@@ -128,34 +149,35 @@ Creates a Run with `run_kind='eval'` and an entry in `evals` linking the targets
 
 ```
 GET /api/v1/evals/{run_id}                # full eval payload
-GET /api/v1/runs/{run_id}/evals           # evals comparing this run to others
 ```
 
 ## OTLP ingest
 
 LiteMLflow supports two OTLP transports:
 
-### HTTP/JSON (default, always enabled)
+### HTTP (default, always enabled)
 
 ```
 POST /v1/traces
 ```
 
-Accepts the OTLP `ExportTraceServiceRequest` shape serialised as JSON.
+Accepts an OTLP `ExportTraceServiceRequest` as protobuf (`application/x-protobuf`,
+the default of OpenTelemetry SDKs) or JSON, optionally gzip-compressed.
+The order of spans does not matter: a child may arrive before its parent.
 Spans are mapped to LiteMLflow's `traces` table by:
 
 - `trace_id`, `span_id` → IDs (hex)
 - `attributes` → `attributes_json`
 - `events` → `events_json`
 - `status` → status_code, status_message
-- `litemlflow.run_id` resource attribute → `run_id` (optional)
+- `litemlflow.run_id` span or resource attribute → `run_id` (optional)
 
 ### gRPC (opt-in, v1.0)
 
 When `--otlp-grpc-addr` is set, LiteMLflow also starts a gRPC listener
 implementing `opentelemetry.proto.collector.trace.v1.TraceService.Export`.
 
-The field mapping is identical to the HTTP/JSON path. The response always
+The field mapping is identical to the HTTP path. The response always
 reports `partial_success.rejected_spans = 0` — malformed IDs are recorded
 best-effort rather than rejected.
 

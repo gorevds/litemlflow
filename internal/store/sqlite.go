@@ -52,6 +52,11 @@ func OpenSQLite(ctx context.Context, path, root string) (*SQLiteStore, error) {
 	//     also 1000, but we set it explicitly so future driver changes don't
 	//     drift our durability profile).
 	//
+	// _txlock=immediate: every transaction here ends up writing. Taking the
+	// write lock at BEGIN makes writers queue on busy_timeout; a deferred
+	// transaction that reads first fails with SQLITE_BUSY_SNAPSHOT instead,
+	// which no timeout can resolve.
+	//
 	// mmap_size is *not* set globally because some 32-bit ARM kernels OOM on
 	// 256 MiB mmap regions. Operators who want it can set
 	// `LITEMLFLOW_SQLITE_MMAP_MIB=256` and we'll layer it on after Open.
@@ -59,7 +64,7 @@ func OpenSQLite(ctx context.Context, path, root string) (*SQLiteStore, error) {
 		"file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)"+
 			"&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)"+
 			"&_pragma=cache_size(-65536)&_pragma=temp_store(MEMORY)"+
-			"&_pragma=wal_autocheckpoint(1000)",
+			"&_pragma=wal_autocheckpoint(1000)&_txlock=immediate",
 		path,
 	)
 	db, err := sql.Open("sqlite", dsn)
@@ -1441,6 +1446,28 @@ func (s *SQLiteStore) GetPromptByAlias(ctx context.Context, workspaceID, name, a
 		return nil, err
 	}
 	return s.GetPromptVersion(ctx, workspaceID, name, v)
+}
+
+// ListPromptAliases returns every alias of a prompt as alias → version.
+func (s *SQLiteStore) ListPromptAliases(ctx context.Context, workspaceID, name string) (map[string]int64, error) {
+	if workspaceID == "" {
+		workspaceID = "default"
+	}
+	rows, err := s.db.QueryContext(ctx, `SELECT alias, version FROM prompt_aliases WHERE workspace_id = ? AND name = ?`, workspaceID, name)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := map[string]int64{}
+	for rows.Next() {
+		var alias string
+		var version int64
+		if err := rows.Scan(&alias, &version); err != nil {
+			return nil, err
+		}
+		out[alias] = version
+	}
+	return out, rows.Err()
 }
 
 func scanPrompt(row *sql.Row, workspaceID string) (*model.Prompt, error) {
