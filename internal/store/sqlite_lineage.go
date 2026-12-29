@@ -401,17 +401,22 @@ func (s *SQLiteStore) runDatasetEdges(ctx context.Context, runID, workspaceID st
 
 // ----- janitor -----
 
-// ArchiveStaleRuns transitions all RUNNING runs whose start_time is before
-// staleBefore (unix ms) to FAILED, sets end_time to now, and inserts the
+// staleRunPredicate matches RUNNING runs that started before ?1 and have shown
+// no sign of life since: no metric, no span, no child run. Start time alone
+// would fail a training job that simply takes longer than the threshold.
+const staleRunPredicate = `status = 'RUNNING' AND lifecycle_stage = 'active' AND start_time < ?1
+	AND NOT EXISTS (SELECT 1 FROM metrics_latest m WHERE m.run_id = runs.id AND m.timestamp >= ?1)
+	AND NOT EXISTS (SELECT 1 FROM traces t WHERE t.run_id = runs.id AND t.start_time >= ?1 * 1000000)
+	AND NOT EXISTS (SELECT 1 FROM runs c WHERE c.parent_run_id = runs.id AND c.start_time >= ?1)`
+
+// ArchiveStaleRuns transitions RUNNING runs with no activity since staleBefore
+// (unix ms) to FAILED, sets end_time to now, and inserts the
 // lmf.auto_archived=stale tag. Returns the number of runs archived.
 func (s *SQLiteStore) ArchiveStaleRuns(ctx context.Context, staleBefore int64) (int, error) {
 	now := time.Now().UnixMilli()
 
 	// Find the stale runs first so we can insert tags.
-	rows, err := s.db.QueryContext(ctx, `
-		SELECT id FROM runs
-		WHERE status = 'RUNNING' AND start_time < ? AND lifecycle_stage = 'active'
-	`, staleBefore)
+	rows, err := s.db.QueryContext(ctx, `SELECT id FROM runs WHERE `+staleRunPredicate, staleBefore)
 	if err != nil {
 		return 0, fmt.Errorf("query stale runs: %w", err)
 	}
@@ -460,20 +465,18 @@ func (s *SQLiteStore) ArchiveStaleRuns(ctx context.Context, staleBefore int64) (
 	}
 	defer tagStmt.Close()
 
-	updateStmt, err := tx.PrepareContext(ctx, `
-		UPDATE runs SET status = 'FAILED', end_time = ?
-		WHERE id = ? AND status = 'RUNNING' AND lifecycle_stage = 'active'
-	`)
+	updateStmt, err := tx.PrepareContext(ctx,
+		`UPDATE runs SET status = 'FAILED', end_time = ?2 WHERE id = ?3 AND `+staleRunPredicate)
 	if err != nil {
 		return 0, err
 	}
 	defer updateStmt.Close()
 
-	// Re-check the stale predicate in the UPDATE: a run that finished (or was
-	// deleted) after the SELECT above must not be clobbered to FAILED.
+	// Re-check the stale predicate in the UPDATE: a run that finished, logged
+	// a metric or was deleted after the SELECT above must not be clobbered to FAILED.
 	archived := ids[:0:0]
 	for _, id := range ids {
-		res, err := updateStmt.ExecContext(ctx, now, id)
+		res, err := updateStmt.ExecContext(ctx, staleBefore, now, id)
 		if err != nil {
 			return 0, fmt.Errorf("update run %s: %w", id, err)
 		}

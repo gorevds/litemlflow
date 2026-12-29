@@ -3,6 +3,7 @@ package native
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
@@ -366,7 +367,23 @@ func (h *Handler) ListEchoDeliveries(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, map[string]any{"entries": []any{}})
 		return
 	}
-	entries := h.EchoLog.List(max)
+	// The ring buffer is shared by the whole process; show only deliveries of
+	// this workspace's webhooks.
+	hooks, err := h.Store.ListWebhooks(r.Context(), workspaceFromReq(r), nil)
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	mine := make(map[int64]bool, len(hooks))
+	for _, wh := range hooks {
+		mine[wh.ID] = true
+	}
+	entries := []webhooks.EchoEntry{}
+	for _, e := range h.EchoLog.List(0) {
+		if mine[e.WebhookID] && len(entries) < max {
+			entries = append(entries, e)
+		}
+	}
 	writeJSON(w, map[string]any{"entries": entries})
 }
 
@@ -483,9 +500,17 @@ func (h *Handler) CloneExperiment(w http.ResponseWriter, r *http.Request) {
 // Returns the dashboard row or, if none exists, an empty dashboard so the
 // UI can render the "+ Add widget" empty state without a separate code path.
 func (h *Handler) GetDashboard(w http.ResponseWriter, r *http.Request) {
-	project := chi.URLParam(r, "project")
+	project := pathParam(r, "project")
 	ws := workspaceFromReq(r)
 	d, err := h.Store.GetDashboard(r.Context(), ws, project)
+	if raw := chi.URLParam(r, "project"); errors.Is(err, store.ErrNotFound) && raw != project {
+		// Before v2.3 the key was stored still percent-encoded.
+		d, err = h.Store.GetDashboard(r.Context(), ws, raw)
+	}
+	if err != nil && !errors.Is(err, store.ErrNotFound) {
+		writeStoreErr(w, err)
+		return
+	}
 	if err != nil {
 		// Synthesize an empty dashboard rather than returning 404.
 		writeJSON(w, &model.Dashboard{
@@ -506,7 +531,7 @@ type saveDashboardReq struct {
 }
 
 func (h *Handler) SaveDashboard(w http.ResponseWriter, r *http.Request) {
-	project := chi.URLParam(r, "project")
+	project := pathParam(r, "project")
 	ws := workspaceFromReq(r)
 	var req saveDashboardReq
 	if err := decodeJSON(r, &req); err != nil {

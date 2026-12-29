@@ -24,6 +24,7 @@ package native
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -66,7 +67,20 @@ func (h *Handler) CreateDatasetVersion(w http.ResponseWriter, r *http.Request) {
 	// limit being raised for this route or operator override.
 	r.Body = http.MaxBytesReader(w, r.Body, maxDatasetUploadBytes)
 
-	if err := r.ParseMultipartForm(32 << 20); err != nil {
+	err := r.ParseMultipartForm(32 << 20)
+	if r.MultipartForm != nil {
+		// net/http cleans up only the request it created itself; middleware
+		// replaced that one via WithContext, so the spooled part would stay in
+		// the temp directory forever.
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
+	}
+	if err != nil {
+		var tooBig *http.MaxBytesError
+		if errors.As(err, &tooBig) {
+			writeError(w, http.StatusRequestEntityTooLarge, codePayloadTooLarge,
+				fmt.Sprintf("dataset exceeds the %d-byte upload limit", tooBig.Limit))
+			return
+		}
 		writeError(w, http.StatusBadRequest, "INVALID_PARAMETER_VALUE",
 			"expected multipart/form-data with 'file' field: "+err.Error())
 		return

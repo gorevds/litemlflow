@@ -334,7 +334,7 @@ func TestSpansInsertAndQuery(t *testing.T) {
 	if len(got) != 2 {
 		t.Fatalf("want 2 spans, got %d", len(got))
 	}
-	got2, err := s.GetSpansByTrace(ctx, traceID)
+	got2, err := s.GetSpansByTrace(ctx, "", traceID)
 	if err != nil || len(got2) != 2 {
 		t.Fatalf("by trace: %v / %d", err, len(got2))
 	}

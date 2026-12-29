@@ -45,7 +45,7 @@ func TestValidationErrorsCarrySentinels(t *testing.T) {
 			t.Errorf("SearchRuns(%q): want ErrInvalidFilter, got %v", f, err)
 		}
 	}
-	if _, err := s.SearchExperiments(ctx, store.SearchOptions{Filter: "tags.x = 'y'"}); !errors.Is(err, store.ErrInvalidFilter) {
+	if _, err := s.SearchExperiments(ctx, store.SearchOptions{Filter: "bogus = 'y'"}); !errors.Is(err, store.ErrInvalidFilter) {
 		t.Errorf("SearchExperiments: want ErrInvalidFilter, got %v", err)
 	}
 	if _, err := s.SearchRegisteredModels(ctx, "default", "name ~ 'x'", 10, ""); !errors.Is(err, store.ErrInvalidFilter) {

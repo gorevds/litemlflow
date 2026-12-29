@@ -13,11 +13,13 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -272,10 +274,23 @@ type mlflowRun struct {
 }
 
 type mlflowMetric struct {
-	Key       string  `json:"key"`
-	Value     float64 `json:"value"`
-	Timestamp int64   `json:"timestamp"`
-	Step      int64   `json:"step"`
+	Key       string       `json:"key"`
+	Value     lenientFloat `json:"value"`
+	Timestamp int64        `json:"timestamp"`
+	Step      int64        `json:"step"`
+}
+
+// lenientFloat accepts the strings "NaN", "Infinity" and "-Infinity", which is
+// how MLflow's protobuf-JSON encodes a diverged metric.
+type lenientFloat float64
+
+func (f *lenientFloat) UnmarshalJSON(b []byte) error {
+	v, err := strconv.ParseFloat(strings.Trim(string(b), `"`), 64)
+	if err != nil {
+		return fmt.Errorf("metric value %s: %w", b, err)
+	}
+	*f = lenientFloat(v)
+	return nil
 }
 
 type mlflowArtifact struct {
@@ -585,13 +600,22 @@ func (m *MLflowImporter) importRun(ctx context.Context, localExpID int64, run ml
 			return stats, fmt.Errorf("metric history %q on run %s: %w", key, info.RunID, err)
 		}
 		batch := make([]model.Metric, 0, len(history))
+		skipped := 0
 		for _, h := range history {
+			v := float64(h.Value)
+			if math.IsNaN(v) || math.IsInf(v, 0) {
+				skipped++ // the target store keeps finite values only
+				continue
+			}
 			batch = append(batch, model.Metric{
 				Key:       h.Key,
-				Value:     h.Value,
+				Value:     v,
 				Timestamp: h.Timestamp,
 				Step:      h.Step,
 			})
+		}
+		if skipped > 0 {
+			fmt.Printf("[import] note: run %s: skipped %d non-finite value(s) of metric %q\n", info.RunID, skipped, key)
 		}
 		if err := m.Store.LogMetrics(ctx, info.RunID, batch); err != nil {
 			return stats, fmt.Errorf("log metrics %q on run %s: %w", key, info.RunID, err)

@@ -67,7 +67,7 @@ func writeRunEvent(ctx context.Context, q dbtx, kind, runID string, payload map[
 
 // PruneEventsBefore deletes event rows with ts_ms < beforeMs. Used by
 // the janitor to bound monotonic growth of the events table when
-// LITEMLFLOW_EVENTS_RETENTION_DAYS is configured. Returns the row count.
+// LITEMLFLOW_EVENTS_RETENTION is configured. Returns the row count.
 func (s *SQLiteStore) PruneEventsBefore(ctx context.Context, beforeMs int64) (int, error) {
 	res, err := s.db.ExecContext(ctx, `DELETE FROM events WHERE ts_ms < ?`, beforeMs)
 	if err != nil {

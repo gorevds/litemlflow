@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime"
 	"net/http"
 	"path"
 	"strconv"
@@ -34,6 +35,9 @@ type Handler struct {
 	// MaxArtifactSize caps a single artifact upload in bytes
 	// (config.MaxArtifactSize). <= 0 uses the 5 GiB default.
 	MaxArtifactSize int64
+	// OnRunCreated and OnMetricsLogged feed the Prometheus counters; optional.
+	OnRunCreated    func()
+	OnMetricsLogged func(n int)
 }
 
 // Mount attaches the MLflow REST API to the given router.
@@ -150,7 +154,7 @@ func (h *Handler) CreateExperiment(w http.ResponseWriter, r *http.Request) {
 	}
 	tags := make([]model.KV, 0, len(req.Tags))
 	for _, t := range req.Tags {
-		tags = append(tags, model.KV{Key: t.Key, Value: t.Value})
+		tags = append(tags, model.KV(t))
 	}
 	// TENANCY: scope to workspace
 	id, err := h.Store.CreateExperiment(r.Context(), &model.Experiment{
@@ -216,7 +220,10 @@ type searchExperimentsResp struct {
 // SearchExperiments handles POST /api/2.0/mlflow/experiments/search.
 func (h *Handler) SearchExperiments(w http.ResponseWriter, r *http.Request) {
 	var req searchExperimentsReq
-	_ = decodeJSON(r, &req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err)
+		return
+	}
 	// Allow query-string variant too.
 	if req.MaxResults == 0 {
 		if v := r.URL.Query().Get("max_results"); v != "" {
@@ -417,19 +424,12 @@ func (h *Handler) CreateRun(w http.ResponseWriter, r *http.Request) {
 		StartTime:    req.StartTime,
 		Name:         req.RunName,
 	}
-	// Extract parent_run_id from tags if the MLflow client set it.
-	for _, t := range req.Tags {
-		if t.Key == "mlflow.parentRunId" {
-			run.ParentRunID = t.Value
-			break
-		}
-	}
-	if err := h.Store.CreateRun(r.Context(), run); err != nil {
+	if err := h.Store.CreateRunWithTags(r.Context(), run, tagsFromDTO(req.Tags)); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
-	for _, t := range req.Tags {
-		_ = h.Store.SetTag(r.Context(), run.ID, model.KV{Key: t.Key, Value: t.Value})
+	if h.OnRunCreated != nil {
+		h.OnRunCreated()
 	}
 	// Fire webhook for run creation.
 	if h.Dispatcher != nil {
@@ -695,7 +695,10 @@ type searchRunsResp struct {
 // matches it by accident.
 func (h *Handler) SearchRuns(w http.ResponseWriter, r *http.Request) {
 	var req searchRunsReq
-	_ = decodeJSON(r, &req)
+	if err := decodeJSON(r, &req); err != nil {
+		writeBadRequest(w, err)
+		return
+	}
 	expIDs := make([]int64, 0, len(req.ExperimentIDs))
 	for _, s := range req.ExperimentIDs {
 		n, err := strconv.ParseInt(s, 10, 64)
@@ -765,27 +768,42 @@ func (h *Handler) SearchRuns(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	runs := make([]runDTO, 0, len(res.Items))
+	if asOf == 0 {
+		ids := make([]string, len(res.Items))
+		for i, run := range res.Items {
+			ids[i] = run.ID
+		}
+		data, err := h.Store.GetRunsData(r.Context(), ids)
+		if err != nil {
+			writeStoreErr(w, err)
+			return
+		}
+		for _, run := range res.Items {
+			d := data[run.ID]
+			runs = append(runs, runDTO{
+				Info:   runInfoToDTO(run),
+				Data:   runDataDTO{Metrics: metricsToDTO(d.Metrics), Params: paramsToDTO(d.Params), Tags: tagsToDTO(d.Tags)},
+				Inputs: datasetInputsToDTO(d.Datasets),
+			})
+		}
+		writeJSON(w, searchRunsResp{Runs: runs, NextPageToken: res.NextPageToken})
+		return
+	}
 	for _, run := range res.Items {
 		// v1.5 stable: filter out runs that did not exist at as_of and
 		// reconstruct per-run state via the event log.
-		var runForDTO = run
-		var asOfTags []model.KV
-		if asOf > 0 {
-			if run.StartTime > asOf {
+		if run.StartTime > asOf {
+			continue
+		}
+		replayed, tags, err := h.Store.GetRunAsOfInWorkspace(r.Context(), run.ID, currentWorkspace(r), asOf)
+		if err != nil {
+			if errors.Is(err, store.ErrNotFound) {
 				continue
 			}
-			replayed, tags, err := h.Store.GetRunAsOfInWorkspace(r.Context(), run.ID, currentWorkspace(r), asOf)
-			if err != nil {
-				if errors.Is(err, store.ErrNotFound) {
-					continue
-				}
-				writeStoreErr(w, err)
-				return
-			}
-			runForDTO = replayed
-			asOfTags = tags
+			writeStoreErr(w, err)
+			return
 		}
-		data, err := h.collectRunData(r, run.ID, asOf, asOfTags)
+		data, err := h.collectRunData(r, run.ID, asOf, tags)
 		if err != nil {
 			writeStoreErr(w, err)
 			return
@@ -795,7 +813,7 @@ func (h *Handler) SearchRuns(w http.ResponseWriter, r *http.Request) {
 			writeStoreErr(w, err)
 			return
 		}
-		runs = append(runs, runDTO{Info: runInfoToDTO(runForDTO), Data: data, Inputs: inputs})
+		runs = append(runs, runDTO{Info: runInfoToDTO(replayed), Data: data, Inputs: inputs})
 	}
 	writeJSON(w, searchRunsResp{Runs: runs, NextPageToken: res.NextPageToken})
 }
@@ -834,6 +852,7 @@ func (h *Handler) LogMetric(w http.ResponseWriter, r *http.Request) {
 		writeStoreErr(w, err)
 		return
 	}
+	h.metricsLogged(1)
 	writeJSON(w, struct{}{})
 }
 
@@ -894,28 +913,18 @@ func (h *Handler) LogBatch(w http.ResponseWriter, r *http.Request) {
 			"batch caps exceeded (metrics<=1000, params<=100, tags<=100)")
 		return
 	}
-	metrics := make([]model.Metric, 0, len(req.Metrics))
+	batch := store.RunBatch{Tags: tagsFromDTO(req.Tags)}
 	for _, m := range req.Metrics {
-		metrics = append(metrics, model.Metric{Key: m.Key, Value: m.Value, Timestamp: m.Timestamp, Step: m.Step})
-	}
-	if err := h.Store.LogMetrics(r.Context(), req.RunID, metrics); err != nil {
-		writeStoreErr(w, err)
-		return
+		batch.Metrics = append(batch.Metrics, model.Metric{Key: m.Key, Value: m.Value, Timestamp: m.Timestamp, Step: m.Step})
 	}
 	for _, p := range req.Params {
-		if err := h.Store.LogParam(r.Context(), req.RunID, model.Param{Key: p.Key, Value: p.Value}); err != nil {
-			writeStoreErr(w, err)
-			return
-		}
+		batch.Params = append(batch.Params, model.Param{Key: p.Key, Value: p.Value})
 	}
-	tags := make([]model.KV, 0, len(req.Tags))
-	for _, t := range req.Tags {
-		tags = append(tags, model.KV{Key: t.Key, Value: t.Value})
-	}
-	if err := h.Store.SetTags(r.Context(), req.RunID, tags); err != nil {
+	if err := h.Store.LogBatch(r.Context(), req.RunID, batch); err != nil {
 		writeStoreErr(w, err)
 		return
 	}
+	h.metricsLogged(len(batch.Metrics))
 	writeJSON(w, struct{}{})
 }
 
@@ -1208,19 +1217,26 @@ func artifactsRouter(h *Handler) http.Handler {
 			return
 		}
 		switch req.Method {
-		case http.MethodGet:
+		case http.MethodGet, http.MethodHead:
 			rc, size, err := h.Artifacts.Open(runID, rel)
 			if err != nil {
 				writeArtifactErr(w, err)
 				return
 			}
 			defer rc.Close()
+			// Always an opaque download: artifacts are untrusted content and
+			// must not render as HTML on this origin.
 			w.Header().Set("Content-Type", "application/octet-stream")
-			w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
-			// Quote-escape the filename to defeat header-injection via crafted
-			// artifact names (defense in depth — paths are already validated).
-			safeName := strings.ReplaceAll(path.Base(rel), `"`, `\"`)
-			w.Header().Set("Content-Disposition", `attachment; filename="`+safeName+`"`)
+			w.Header().Set("Content-Disposition",
+				mime.FormatMediaType("attachment", map[string]string{"filename": path.Base(rel)}))
+			if seeker, ok := rc.(io.ReadSeeker); ok {
+				// Range and HEAD support, so an interrupted download resumes.
+				http.ServeContent(w, req, "", time.Time{}, seeker)
+				return
+			}
+			if size >= 0 {
+				w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+			}
 			_, _ = io.Copy(w, rc)
 		case http.MethodPut:
 			// The global body-limit middleware skips this route (artifacts
@@ -1304,6 +1320,20 @@ func splitQueryPath(p string) (string, string) {
 		return parts[0], ""
 	}
 	return parts[0], parts[1]
+}
+
+func tagsFromDTO(in []tagDTO) []model.KV {
+	out := make([]model.KV, 0, len(in))
+	for _, t := range in {
+		out = append(out, model.KV{Key: t.Key, Value: t.Value})
+	}
+	return out
+}
+
+func (h *Handler) metricsLogged(n int) {
+	if h.OnMetricsLogged != nil && n > 0 {
+		h.OnMetricsLogged(n)
+	}
 }
 
 // ---- shared helpers --------------------------------------------------------

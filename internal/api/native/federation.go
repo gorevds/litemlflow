@@ -22,6 +22,7 @@ package native
 
 import (
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -36,7 +37,6 @@ import (
 
 	"github.com/gorevds/litemlflow/internal/federation"
 	"github.com/gorevds/litemlflow/internal/model"
-	"github.com/gorevds/litemlflow/internal/store"
 )
 
 // addPeerReq is the request body for POST /api/v1/federate/peers.
@@ -104,7 +104,7 @@ func (h *Handler) AddPeer(w http.ResponseWriter, r *http.Request) {
 				"failed to generate secret: "+err.Error())
 			return
 		}
-	} else if len(secret) != 64 {
+	} else if raw, err := hex.DecodeString(secret); err != nil || len(raw) != 32 {
 		writeError(w, http.StatusBadRequest, codeInvalidParameter,
 			"secret must be 64 hex chars (32 bytes)")
 		return
@@ -260,12 +260,14 @@ func (h *Handler) FederateSearch(w http.ResponseWriter, r *http.Request) {
 	if req.Max <= 0 {
 		req.Max = 10
 	}
+	req.Max = min(req.Max, 50)
 
 	// Reuse the local-search code path. Workspace is taken from the
 	// peer's request header (set by the federating client to its OWN
 	// workspace name) — this lets cross-workspace federation work in
 	// the future, falls back to "default".
-	results := h.runLocalSearch(r.Context(), workspaceFromReq(r), req.Q, req.Kind, req.Max)
+	results := h.localSearch(r.Context(), workspaceFromReq(r), req.Q, strings.ToLower(req.Kind),
+		searchLimits{experiments: req.Max, runs: req.Max, prompts: req.Max})
 	writeJSON(w, map[string]any{
 		"instance": h.federationOurName(),
 		"results":  results,
@@ -325,89 +327,6 @@ func (h *Handler) federationOurName() string {
 		return h.Cfg.FederationName
 	}
 	return "lmf-self"
-}
-
-// runLocalSearch is a minimal slice of the existing GlobalSearch logic
-// invoked locally by FederateSearch. We don't recurse: the calling peer
-// is responsible for its own fan-out.
-//
-// The full GlobalSearch handler is in handlers.go; here we only need
-// the local part. Cleaner option in v1.4: refactor GlobalSearch to
-// expose the local-only path as a public store-backed helper.
-func (h *Handler) runLocalSearch(ctx context.Context, workspaceID, q, kind string, max int) []searchResultItem {
-	if max <= 0 {
-		max = 10
-	}
-	out := []searchResultItem{}
-
-	// Reuse the existing search infrastructure. We call the same store
-	// methods the GlobalSearch handler uses. Caps below match the
-	// handler's caps.
-	if kind == "" || kind == "all" || kind == "runs" {
-		runs, err := h.Store.SearchRunsByName(ctx, workspaceID, q, max)
-		if err == nil {
-			for _, r := range runs {
-				out = append(out, searchResultItem{
-					Kind:  "run",
-					ID:    r.ID,
-					Title: r.Name,
-					URL:   "#/experiments/" + strconv.FormatInt(r.ExperimentID, 10) + "/runs/" + r.ID,
-				})
-			}
-		}
-	}
-	if kind == "" || kind == "all" || kind == "experiments" {
-		exps, err := h.Store.SearchExperiments(ctx, store.SearchOptions{
-			Filter:     "name LIKE '%" + escapeLikeBangSafe(q) + "%'",
-			MaxResults: max, WorkspaceID: workspaceID,
-		})
-		if err == nil {
-			for _, e := range exps.Items {
-				out = append(out, searchResultItem{
-					Kind:  "experiment",
-					ID:    strconv.FormatInt(e.ID, 10),
-					Title: e.Name,
-					URL:   "#/experiments/" + strconv.FormatInt(e.ID, 10),
-				})
-			}
-		}
-	}
-	if kind == "" || kind == "all" || kind == "prompts" {
-		// Prompts are scoped to the caller's workspace; ListPrompts returns
-		// the latest version per name. Server-side substring match over q
-		// (case-insensitive) — peers don't have access to the caller's
-		// localStorage prompt-name index that GlobalSearch relies on, so the
-		// federated path matches against all known names in the workspace.
-		prompts, err := h.Store.ListPrompts(ctx, workspaceID)
-		if err == nil {
-			ql := strings.ToLower(q)
-			matched := 0
-			for _, p := range prompts {
-				if matched >= max {
-					break
-				}
-				if ql != "" && !strings.Contains(strings.ToLower(p.Name), ql) {
-					continue
-				}
-				out = append(out, searchResultItem{
-					Kind:  "prompt",
-					ID:    p.Name,
-					Title: p.Name,
-					URL:   "#/prompts/" + p.Name,
-				})
-				matched++
-			}
-		}
-	}
-	return out
-}
-
-// escapeLikeBangSafe escapes single-quotes for the SQL LIKE filter we
-// build. The store's filter parser allows simple wildcards; this is
-// shared with the GlobalSearch handler in handlers.go, kept as a small
-// duplicate to avoid yet another refactor.
-func escapeLikeBangSafe(q string) string {
-	return strings.ReplaceAll(q, "'", "''")
 }
 
 // ----- federated fan-out invoked by /api/v1/search?federated=1 -----

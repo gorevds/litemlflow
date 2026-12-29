@@ -22,6 +22,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"io/fs"
 	"log/slog"
 	"net"
 	"net/http"
@@ -36,6 +37,7 @@ import (
 	"github.com/gorevds/litemlflow/internal/artifact"
 	"github.com/gorevds/litemlflow/internal/auth"
 	"github.com/gorevds/litemlflow/internal/config"
+	"github.com/gorevds/litemlflow/internal/datasets"
 	"github.com/gorevds/litemlflow/internal/migrations"
 	"github.com/gorevds/litemlflow/internal/migrator"
 	"github.com/gorevds/litemlflow/internal/server"
@@ -192,15 +194,16 @@ func runUp(args []string) error {
 		return err
 	}
 	logger := newLogger(cfg.DevMode)
-	// Deprecation warning for auth=basic. The mode stays functional in v1.x
-	// (this release is v1.2-rc) but is scheduled for removal at v2.0 in
-	// favour of OIDC + a one-shot bootstrap-admin cookie. Loud-by-design.
+	for _, w := range cfg.Warnings {
+		logger.Warn("config: " + w)
+	}
+	// auth=basic is deprecated in favour of OIDC but supported throughout v2.x.
 	if cfg.Auth == "basic" {
 		logger.Warn(
-			"DEPRECATED: --auth=basic will be removed in v2.0. "+
+			"DEPRECATED: --auth=basic will be removed in v3.0. "+
 				"Migrate to --auth=oidc (recommended) or stay on --auth=none for solo deploys. "+
 				"See docs/security-audit.md#deprecated-basic-auth.",
-			slog.String("scheduled_removal", "v2.0"),
+			slog.String("scheduled_removal", "v3.0"),
 		)
 	}
 	// v2.1: the legacy v0.3 → v1.2 mirror was removed (T4.17). The v1.2
@@ -488,41 +491,61 @@ func writeDirToTar(tw *tar.Writer, root string, skip ...string) error {
 	}
 	return filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
 		if err != nil {
+			// The server may be running: a file removed since its directory
+			// was read is not an error.
+			if errors.Is(err, fs.ErrNotExist) && path != root {
+				return nil
+			}
 			return err
 		}
 		rel, _ := filepath.Rel(root, path)
 		if rel == "." {
 			return nil
 		}
-		if len(skipAbs) > 0 {
-			if a, aerr := filepath.Abs(path); aerr == nil && skipAbs[a] {
-				return nil
+		if a, aerr := filepath.Abs(path); aerr == nil && skipAbs[a] {
+			if info.IsDir() {
+				return filepath.SkipDir
 			}
+			return nil
 		}
-		hdr, err := tar.FileInfoHeader(info, "")
-		if err != nil {
-			return err
+		if !info.IsDir() && (!info.Mode().IsRegular() || artifact.IsTempFile(info.Name()) || datasets.IsTempFile(info.Name())) {
+			return nil // sockets, links, unfinished uploads
 		}
-		hdr.Name = filepath.ToSlash(rel)
-		if err := tw.WriteHeader(hdr); err != nil {
-			return err
-		}
-		if info.Mode().IsRegular() {
-			// Close each file before moving on: a deferred Close inside the
-			// Walk callback kept every file open until the whole walk ended,
-			// exhausting file descriptors on large artifact trees.
-			fp, err := os.Open(path)
-			if err != nil {
-				return err
-			}
-			_, cerr := io.Copy(tw, fp)
-			_ = fp.Close()
-			if cerr != nil {
-				return cerr
-			}
-		}
-		return nil
+		return writePathToTar(tw, path, filepath.ToSlash(rel))
 	})
+}
+
+// writePathToTar archives one regular file or directory entry. The header size
+// comes from the open file and exactly that many bytes are copied, so a file
+// that is appended to meanwhile cannot corrupt the archive.
+func writePathToTar(tw *tar.Writer, path, name string) error {
+	fp, err := os.Open(path)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	defer fp.Close()
+	info, err := fp.Stat()
+	if err != nil {
+		return err
+	}
+	hdr, err := tar.FileInfoHeader(info, "")
+	if err != nil {
+		return err
+	}
+	hdr.Name = name
+	if err := tw.WriteHeader(hdr); err != nil {
+		return err
+	}
+	if info.IsDir() {
+		return nil
+	}
+	if _, err := io.CopyN(tw, fp, info.Size()); err != nil {
+		return fmt.Errorf("archive %s: %w", name, err)
+	}
+	return nil
 }
 
 // streamS3IntoTar walks every artifact under every run via the

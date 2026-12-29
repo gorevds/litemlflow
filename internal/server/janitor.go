@@ -13,19 +13,21 @@ type JanitorStore interface {
 	// cutoff (unix ms). Returns the number of rows deleted. Optional —
 	// only invoked when retention is configured.
 	PruneEventsBefore(ctx context.Context, beforeMs int64) (int, error)
+	// GarbageCollectSessions deletes expired login sessions.
+	GarbageCollectSessions(ctx context.Context) (int, error)
 }
 
 // StartJanitor launches a background goroutine that scans for stale RUNNING
-// runs and transitions them to FAILED every interval. The goroutine exits when
-// ctx is canceled. staleAfter is the maximum age of a RUNNING run before it is
-// considered stale (e.g. 24h).
+// runs and transitions them to FAILED every interval, and deletes expired
+// sessions. The goroutine exits when ctx is canceled. staleAfter is how long a
+// RUNNING run may go without activity before it is considered stale (e.g. 24h).
 //
 // eventsRetention > 0 enables the v1.5 event-log pruner; older events are
 // deleted on the same tick. eventsRetention == 0 disables pruning (events
 // grow monotonically).
 //
-// Backpressure / error handling: each tick runs both sweeps sequentially.
-// If one returns an error it is logged and the other still runs.
+// Backpressure / error handling: each tick runs the sweeps sequentially.
+// If one returns an error it is logged and the others still run.
 // The returned stop function cancels the janitor and BLOCKS until its
 // goroutine has fully exited. Callers must invoke it before closing the store
 // (independent-review): otherwise a tick in flight during shutdown runs a
@@ -51,6 +53,11 @@ func StartJanitor(ctx context.Context, st JanitorStore, interval, staleAfter, ev
 					logger.Error("janitor: archive stale runs failed", slog.String("err", err.Error()))
 				} else if n > 0 {
 					logger.Info("janitor: archived stale runs", slog.Int("count", n))
+				}
+				if n, err := st.GarbageCollectSessions(jctx); err != nil {
+					logger.Error("janitor: delete expired sessions failed", slog.String("err", err.Error()))
+				} else if n > 0 {
+					logger.Info("janitor: deleted expired sessions", slog.Int("count", n))
 				}
 				if eventsRetention > 0 {
 					eventsBefore := tick.Add(-eventsRetention).UnixMilli()

@@ -95,7 +95,12 @@ func NewS3Store(cfg S3Config) (*S3Store, error) {
 
 	client := cfg.HTTP
 	if client == nil {
-		client = &http.Client{Timeout: 60 * time.Second}
+		// No overall Timeout: it covers the body, so it would cut off any
+		// download or part upload longer than the limit. A stalled server is
+		// caught by the response-header timeout instead.
+		tr := http.DefaultTransport.(*http.Transport).Clone()
+		tr.ResponseHeaderTimeout = 60 * time.Second
+		client = &http.Client{Transport: tr}
 	}
 
 	threshold := cfg.MultipartThreshold
@@ -357,8 +362,6 @@ func (s *S3Store) completeMultipart(key, uploadID string, parts []multipartPart)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Content-Type", "application/xml")
-
 	resp, err := s.http.Do(req)
 	if err != nil {
 		return err
@@ -367,6 +370,16 @@ func (s *S3Store) completeMultipart(key, uploadID string, parts []multipartPart)
 	respBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("status %d: %s", resp.StatusCode, respBody)
+	}
+	// S3 sends the 200 header before assembling the object, so a failure can
+	// only be reported as an <Error> document in the body.
+	var failure struct {
+		XMLName xml.Name `xml:"Error"`
+		Code    string   `xml:"Code"`
+		Message string   `xml:"Message"`
+	}
+	if xml.Unmarshal(respBody, &failure) == nil {
+		return fmt.Errorf("%s: %s", failure.Code, failure.Message)
 	}
 	return nil
 }
@@ -586,16 +599,33 @@ func (s *S3Store) objectURL(key string) string {
 	return u.String() + "/" + encoded
 }
 
-// encodeKeyPath percent-encodes each segment of the key while preserving
-// segment separators ("/"). url.PathEscape would also escape "/", which is
-// wrong for S3 keys.
-func encodeKeyPath(key string) string {
-	if key == "" {
-		return ""
+// awsEscape percent-encodes everything except the RFC 3986 unreserved
+// characters, which is the encoding SigV4 signs. url.PathEscape leaves
+// "=", "+", "@", ":", "&" and "$" as they are and url.QueryEscape turns a space
+// into "+", so keys like "epoch=1.ckpt" failed with SignatureDoesNotMatch.
+func awsEscape(s string) string {
+	const hexDigits = "0123456789ABCDEF"
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' ||
+			c == '-' || c == '.' || c == '_' || c == '~' {
+			b.WriteByte(c)
+			continue
+		}
+		b.WriteByte('%')
+		b.WriteByte(hexDigits[c>>4])
+		b.WriteByte(hexDigits[c&15])
 	}
+	return b.String()
+}
+
+// encodeKeyPath percent-encodes each segment of the key while preserving
+// segment separators ("/").
+func encodeKeyPath(key string) string {
 	parts := strings.Split(key, "/")
 	for i, p := range parts {
-		parts[i] = url.PathEscape(p)
+		parts[i] = awsEscape(p)
 	}
 	return strings.Join(parts, "/")
 }
@@ -606,7 +636,7 @@ func encodeKeyPath(key string) string {
 func (s *S3Store) newRequest(method, key string, body io.Reader, contentLength int64, params url.Values) (*http.Request, error) {
 	rawURL := s.objectURL(key)
 	if len(params) > 0 {
-		rawURL += "?" + params.Encode()
+		rawURL += "?" + canonicalQuery(params)
 	}
 
 	req, err := http.NewRequest(method, rawURL, body)
@@ -664,11 +694,13 @@ func (s *S3Store) sign(req *http.Request, t time.Time, body io.Reader, contentLe
 
 	// ---- Step 1: Canonical request ------------------------------------------
 
-	// Canonical URI: URL-encode the path (but not the slashes).
-	canonicalURI := canonicalizeURI(req.URL.Path)
-
-	// Canonical query string: sorted by name.
-	canonicalQS := canonicalizeQueryString(req.URL.RawQuery)
+	// The URL is already built in canonical form (encodeKeyPath and
+	// canonicalQuery), so what is signed is exactly what is sent.
+	canonicalURI := encodeKeyPath(req.URL.Path)
+	if canonicalURI == "" {
+		canonicalURI = "/"
+	}
+	canonicalQS := req.URL.RawQuery
 
 	// Canonical headers: lowercase name, trimmed value, sorted.
 	signedHeaderNames, canonicalHeaders := buildCanonicalHeaders(req)
@@ -818,39 +850,20 @@ func deriveSigningKey(secret, date, region, service string) []byte {
 	return hmacSHA256(kService, []byte("aws4_request"))
 }
 
-// canonicalizeURI percent-encodes each path segment (but not the slash
-// separators), as required by SigV4. It does NOT double-encode existing %XX
-// sequences — for S3 requests we only receive clean paths from our own code.
-func canonicalizeURI(path string) string {
-	if path == "" {
-		return "/"
-	}
-	segments := strings.Split(path, "/")
-	for i, seg := range segments {
-		segments[i] = url.PathEscape(seg)
-	}
-	return strings.Join(segments, "/")
-}
-
-// canonicalizeQueryString returns a sorted, URL-encoded query string exactly
-// as required by SigV4 (keys sorted, then values sorted for each key).
-func canonicalizeQueryString(rawQuery string) string {
-	if rawQuery == "" {
-		return ""
-	}
-	vals, _ := url.ParseQuery(rawQuery)
+// canonicalQuery returns the query string exactly as SigV4 requires: keys
+// sorted, then values sorted for each key, strictly percent-encoded.
+func canonicalQuery(vals url.Values) string {
 	keys := make([]string, 0, len(vals))
 	for k := range vals {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
-
 	var parts []string
 	for _, k := range keys {
-		vs := vals[k]
+		vs := append([]string(nil), vals[k]...)
 		sort.Strings(vs)
 		for _, v := range vs {
-			parts = append(parts, url.QueryEscape(k)+"="+url.QueryEscape(v))
+			parts = append(parts, awsEscape(k)+"="+awsEscape(v))
 		}
 	}
 	return strings.Join(parts, "&")

@@ -95,7 +95,7 @@ type Config struct {
 	JanitorInterval time.Duration
 	// RunStaleAfter is the maximum age of a RUNNING run; older ones are archived
 	// to FAILED with the tag lmf.auto_archived=stale (default 24h).
-	// Configure via LITEMLFLOW_RUN_STALE_AFTER env var or --run-stale-after flag.
+	// Configure via LITEMLFLOW_RUN_STALE_AFTER env var.
 	RunStaleAfter time.Duration
 
 	// EventsRetention bounds the lifetime of v1.5 time-travel event rows.
@@ -109,6 +109,43 @@ type Config struct {
 	// keying the login rate limiter. Empty (default) = use the TCP peer
 	// address only. Env: LITEMLFLOW_TRUSTED_PROXIES; flag --trusted-proxies.
 	TrustedProxies string
+
+	// Warnings lists environment values that could not be parsed and were
+	// replaced by the default. The CLI logs them at startup.
+	Warnings []string
+}
+
+// badEnv records an ignored environment value.
+func (c *Config) badEnv(name, value, want string) {
+	c.Warnings = append(c.Warnings, fmt.Sprintf("%s=%q is not %s; using the default", name, value, want))
+}
+
+// envDuration overrides dst with a positive duration from the environment.
+func (c *Config) envDuration(name string, dst *time.Duration) {
+	v := os.Getenv(name)
+	if v == "" {
+		return
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil || d <= 0 {
+		c.badEnv(name, v, `a positive duration such as "24h"`)
+		return
+	}
+	*dst = d
+}
+
+// envBytes overrides dst with a positive byte count from the environment.
+func (c *Config) envBytes(name string, dst *int64) {
+	v := os.Getenv(name)
+	if v == "" {
+		return
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		c.badEnv(name, v, "a positive number of bytes")
+		return
+	}
+	*dst = n
 }
 
 // FromEnv returns a Config populated from environment variables, then
@@ -158,11 +195,7 @@ func overlayFromEnv(c Config) Config {
 	if v := os.Getenv("LITEMLFLOW_BASIC_PASS_HASH"); v != "" {
 		c.BasicPassHash = v
 	}
-	if v := os.Getenv("LITEMLFLOW_MAX_ARTIFACT_SIZE"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil {
-			c.MaxArtifactSize = n
-		}
-	}
+	c.envBytes("LITEMLFLOW_MAX_ARTIFACT_SIZE", &c.MaxArtifactSize)
 	// AUTH-OIDC: OIDC env vars
 	if v := os.Getenv("LITEMLFLOW_OIDC_ISSUER"); v != "" {
 		c.OIDCIssuer = v
@@ -179,11 +212,7 @@ func overlayFromEnv(c Config) Config {
 	if v := os.Getenv("LITEMLFLOW_OIDC_SCOPES"); v != "" {
 		c.OIDCScopes = v
 	}
-	if v := os.Getenv("LITEMLFLOW_SESSION_TTL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil {
-			c.SessionTTL = d
-		}
-	}
+	c.envDuration("LITEMLFLOW_SESSION_TTL", &c.SessionTTL)
 	if v := os.Getenv("LITEMLFLOW_DEV"); v == "1" {
 		c.DevMode = true
 	}
@@ -208,11 +237,7 @@ func overlayFromEnv(c Config) Config {
 	if v := os.Getenv("LITEMLFLOW_S3_PREFIX"); v != "" {
 		c.S3Prefix = v
 	}
-	if v := os.Getenv("LITEMLFLOW_S3_MULTIPART_THRESHOLD"); v != "" {
-		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
-			c.S3MultipartThreshold = n
-		}
-	}
+	c.envBytes("LITEMLFLOW_S3_MULTIPART_THRESHOLD", &c.S3MultipartThreshold)
 	if v := os.Getenv("LITEMLFLOW_OTLP_GRPC_ADDR"); v != "" {
 		c.OTLPGRPCAddr = v
 	}
@@ -225,21 +250,9 @@ func overlayFromEnv(c Config) Config {
 	if v := os.Getenv("LITEMLFLOW_JANITOR_ENABLED"); v == "0" || v == "false" {
 		c.JanitorEnabled = false
 	}
-	if v := os.Getenv("LITEMLFLOW_JANITOR_INTERVAL"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			c.JanitorInterval = d
-		}
-	}
-	if v := os.Getenv("LITEMLFLOW_RUN_STALE_AFTER"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			c.RunStaleAfter = d
-		}
-	}
-	if v := os.Getenv("LITEMLFLOW_EVENTS_RETENTION"); v != "" {
-		if d, err := time.ParseDuration(v); err == nil && d > 0 {
-			c.EventsRetention = d
-		}
-	}
+	c.envDuration("LITEMLFLOW_JANITOR_INTERVAL", &c.JanitorInterval)
+	c.envDuration("LITEMLFLOW_RUN_STALE_AFTER", &c.RunStaleAfter)
+	c.envDuration("LITEMLFLOW_EVENTS_RETENTION", &c.EventsRetention)
 	if v := os.Getenv("LITEMLFLOW_TRUSTED_PROXIES"); v != "" {
 		c.TrustedProxies = v
 	}
