@@ -4,6 +4,38 @@ All notable changes to LiteMLflow are documented here. The format follows [Keep 
 
 ## [Unreleased]
 
+## [v2.3.0] — 2026-12-29
+
+### Added
+- **Runs explorer**: filter runs by name or with the search grammar (`metrics.loss < 0.1 and params.optimizer = 'adam'`), sort by any metric, param or attribute, load more pages, export all matching runs to CSV, and find deleted runs and restore them. Filter and order are part of the link.
+- **Interactive charts**: axes, hover readout, step / time / elapsed axis, log scale, smoothing; charts load as they scroll into view and refresh while a run is in progress. The compare page shows latest metrics next to params.
+- **Trace inspector**: nested span tree with input, output, attributes, events, errors and token counts, plus a Traces page that lists spans sent by any OpenTelemetry exporter, with or without a run.
+- `GET /api/v1/traces`, `GET /api/v1/traces/{trace_id}`, `GET /api/v1/prompts/{name}/aliases`.
+- OTLP over HTTP accepts protobuf and gzip, which is what OpenTelemetry SDKs send by default.
+- Artifact downloads support `Range` and `HEAD`. Invalid values of environment variables are reported at startup.
+- UI: artifact folders open in place, prompt text is shown with copy, diff and alias editing, phone layout, `More` menu for administration pages.
+
+### Fixed
+- **Search**: filters are parsed by one tokenizer; values containing `and`, quotes or operators, backticked keys, `ILIKE` and `NOT IN` work for runs, experiments and the registry. `max_results`, ordering and page tokens are consistent.
+- **Traces**: spans whose parent arrives later were rejected; events, nested attributes and status were lost. Migration 016 removes the parent foreign key and records the workspace of run-less traces.
+- **Store**: `log-batch`, run creation and experiment creation are atomic; run name and `mlflow.runName` stay in sync; concurrent writers no longer fail with `database is locked (517)`; run search loads params, metrics and tags in batches.
+- **Janitor**: runs that still log metrics are not marked as stale; expired sessions are removed.
+- **Registry**: archiving existing versions also covers Staging.
+- **S3**: keys with special characters are signed correctly, long transfers are not cut off, failed multipart completion is detected.
+- **Backup**: files that vanish or are still being uploaded no longer break a backup of a running server.
+- **Import**: `NaN` and infinite metric values no longer stop an MLflow import.
+- **UI**: the runs table header was not aligned with its columns; Enter confirmed a deletion while Cancel was focused; cancelling a rename saved it; slow pages overwrote the page opened after them; server error messages were hidden; bulk actions reported success on failure; times were UTC without saying so; copying failed on plain HTTP; negative values were drawn wrongly in analytics.
+- **CI**: the kind smoke test waited for a pod that did not exist yet.
+
+### Security
+- Go 1.26.12 and golang.org/x/net 0.64.0 (standard library and HTTP/2 advisories).
+- The webhook echo log is limited to the caller's workspace.
+
+### Upgrade notes
+- Migration 016 runs at startup. `litemlflow rollback` returns to 015; run-less traces keep their spans but lose the workspace.
+
+## [v2.2.0] — 2026-10-01
+
 ### Added
 - `litemlflow healthcheck [--url URL] [--timeout 3s]`: exits 0 iff `/healthz` returns 200 `{"ok":true}`; default URL follows `LITEMLFLOW_ADDR`. The Docker image now declares `HEALTHCHECK ["/litemlflow","healthcheck"]`.
 - `--trusted-proxies` / `LITEMLFLOW_TRUSTED_PROXIES` (IPs/CIDRs): honour `X-Forwarded-For` / `X-Real-IP` from listed proxies when keying the login rate limiter. Default: TCP peer only.

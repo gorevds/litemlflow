@@ -228,6 +228,7 @@ type Store interface {
 	GetPromptVersion(ctx context.Context, workspaceID, name string, version int64) (*model.Prompt, error)
 	ListPromptVersions(ctx context.Context, workspaceID, name string) ([]*model.Prompt, error)
 	SetPromptAlias(ctx context.Context, workspaceID, name, alias string, version int64) error
+	ListPromptAliases(ctx context.Context, workspaceID, name string) (map[string]int64, error)
 	GetPromptByAlias(ctx context.Context, workspaceID, name, alias string) (*model.Prompt, error)
 
 	// Evals.

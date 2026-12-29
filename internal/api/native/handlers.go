@@ -79,6 +79,7 @@ func (h *Handler) Mount(r chi.Router) {
 	r.Get("/api/v1/prompts/{name}", h.GetLatestPrompt)
 	r.Get("/api/v1/prompts/{name}/versions", h.ListPromptVersions)
 	r.Get("/api/v1/prompts/{name}/versions/{version}", h.GetPromptVersion)
+	r.Get("/api/v1/prompts/{name}/aliases", h.ListPromptAliases)
 	r.Post("/api/v1/prompts/{name}/aliases", h.SetPromptAlias)
 	r.Get("/api/v1/prompts/{name}/aliases/{alias}", h.GetPromptByAlias)
 
@@ -669,6 +670,16 @@ func (h *Handler) SetPromptAlias(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, map[string]any{"ok": true})
+}
+
+// ListPromptAliases handles GET /api/v1/prompts/{name}/aliases.
+func (h *Handler) ListPromptAliases(w http.ResponseWriter, r *http.Request) {
+	aliases, err := h.Store.ListPromptAliases(r.Context(), workspaceFromReq(r), nameParam(r))
+	if err != nil {
+		writeStoreErr(w, err)
+		return
+	}
+	writeJSON(w, map[string]any{"aliases": aliases})
 }
 
 // GetPromptByAlias handles GET /api/v1/prompts/{name}/aliases/{alias}.

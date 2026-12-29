@@ -69,34 +69,108 @@
     document.cookie = `${name}=${encodeURIComponent(value)};expires=${d.toUTCString()};path=/;SameSite=Lax`;
   }
 
-  function fetchJSON(url, init) {
-    init = init || {};
+  // request is fetch() + workspace header + a readable error on non-2xx. The
+  // server explains failures in {error_code, message}; show that, not just
+  // "400 Bad Request".
+  async function request(url, init) {
+    init = Object.assign({}, init);
     init.headers = Object.assign(
       { "Content-Type": "application/json" },
       Workspace.header(),
       init.headers || {}
     );
-    return fetch(url, init).then(r => {
-      if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-      return r.json();
-    });
+    const r = await fetch(url, init);
+    if (r.ok) return r;
+    let msg = "";
+    try {
+      const body = await r.json();
+      msg = body.message || body.error || "";
+    } catch { /* no JSON body */ }
+    if (r.status === 401 && msg.includes("/auth/oidc/start")) oidcLogin();
+    const err = new Error(msg || `${r.status} ${r.statusText}`);
+    err.status = r.status;
+    throw err;
+  }
+  const fetchJSON = (url, init) => request(url, init).then(r => r.json());
+  // For calls whose response may have no JSON body (DELETE → 204).
+  const fetchOK = request;
+
+  const postJSON = (url, body) => fetchJSON(url, { method: "POST", body: JSON.stringify(body || {}) });
+
+  // An expired OIDC session: send the browser through login once and come back
+  // to the same page. The timestamp stops a redirect loop if login does not help.
+  function oidcLogin() {
+    const last = Number(sessionStorage.getItem("litemlflow.oidcAt")) || 0;
+    if (Date.now() - last < 60000) return;
+    sessionStorage.setItem("litemlflow.oidcAt", String(Date.now()));
+    location.href = "/api/v1/auth/oidc/start?return_to=" +
+      encodeURIComponent(location.pathname + location.search + location.hash);
   }
 
-  // fetchOK is fetch() + workspace header + throw on non-2xx, for calls whose
-  // response may have no JSON body (DELETE → 204). A bare fetch() resolves on
-  // 403/404/500, so failures were silently treated as success.
-  function fetchOK(url, init) {
-    init = init || {};
-    init.headers = Object.assign(
-      { "Content-Type": "application/json" },
-      Workspace.header(),
-      init.headers || {}
-    );
-    return fetch(url, init).then(r => {
-      if (!r.ok) throw new Error(`${r.status} ${r.statusText}`);
-      return r;
-    });
+  const errText = err => escapeHTML(err && err.message ? err.message : String(err));
+
+  // Run fn over items a few at a time; one failure does not stop the rest.
+  async function runAll(items, fn, onProgress) {
+    const failed = [];
+    let next = 0, done = 0;
+    const worker = async () => {
+      while (next < items.length) {
+        const item = items[next++];
+        try { await fn(item); } catch (err) { failed.push(err); }
+        if (onProgress) onProgress(++done);
+      }
+    };
+    await Promise.all(Array.from({ length: Math.min(6, items.length) }, worker));
+    return failed;
   }
+
+  // Follow next_page_token until the list ends (or `cap` items).
+  async function fetchAllPages(load, cap) {
+    const out = [];
+    let token = "";
+    do {
+      const page = await load(token);
+      out.push(...page.items);
+      token = page.next || "";
+    } while (token && out.length < cap);
+    return { items: out, truncated: !!token };
+  }
+
+  const fetchExperiments = () => fetchAllPages(async token => {
+    const d = await fetchJSON("/api/2.0/mlflow/experiments/search?max_results=1000" +
+      (token ? "&page_token=" + encodeURIComponent(token) : ""));
+    return { items: d.experiments || [], next: d.next_page_token };
+  }, 20000).then(r => r.items.filter(e => e.lifecycle_stage === "active"));
+
+  // navigator.clipboard exists only on https and localhost; self-hosted
+  // servers are often reached over plain http.
+  async function copyText(text, message) {
+    let ok = false;
+    try { await navigator.clipboard.writeText(text); ok = true; } catch {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.cssText = "position:fixed;opacity:0";
+      ($(".modal-backdrop .modal") || document.body).appendChild(ta);
+      ta.select();
+      try { ok = document.execCommand("copy"); } catch { /* unsupported */ }
+      ta.remove();
+    }
+    showToast(ok ? (message || "Copied") : "Could not copy — select the text and copy it by hand", !ok);
+    return ok;
+  }
+
+  function download(name, type, content) {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([content], { type }));
+    a.download = name;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  // Path segments may hold "#", "?" or "%"; slashes stay separators.
+  const encodePath = p => p.split("/").map(encodeURIComponent).join("/");
+
+  const hashQuery = () => new URLSearchParams(location.hash.split("?")[1] || "");
 
   function escapeHTML(s) {
     return String(s).replace(/[&<>"']/g, ch => ({
@@ -104,11 +178,19 @@
     })[ch]);
   }
 
+  const pad2 = n => String(n).padStart(2, "0");
+
+  // Local time, like the clock of whoever is reading.
   function formatTime(ms) {
     if (!ms) return "—";
     const d = new Date(ms);
-    return d.toISOString().replace("T", " ").slice(0, 19);
+    return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ` +
+      `${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`;
   }
+  // Value for <input type="datetime-local">, which also works in local time.
+  const toLocalInput = ms => formatTime(ms).replace(" ", "T");
+
+  const formatNum = v => window.LMFCharts.num(v);
 
   // clampInt parses `v` as an integer and clamps to [lo, hi]. Falls back
   // to `dflt` if parse fails. Used by the lineage page's depth/fanout knobs.
@@ -119,27 +201,15 @@
   }
 
   function formatDuration(ms) {
-    if (!ms) return "—";
-    if (ms < 1000) return ms + "ms";
+    if (ms == null || Number.isNaN(ms)) return "—";
+    if (ms < 1000) return Math.max(0, Math.round(ms)) + "ms";
     const s = ms / 1000;
     if (s < 60) return s.toFixed(1) + "s";
-    const m = Math.floor(s / 60), rs = s % 60;
-    return m + "m " + rs.toFixed(0) + "s";
-  }
-
-  function formatNS(ns) {
-    if (ns < 1000) return ns + "ns";
-    if (ns < 1e6) return (ns / 1000).toFixed(1) + "µs";
-    if (ns < 1e9) return (ns / 1e6).toFixed(1) + "ms";
-    return (ns / 1e9).toFixed(2) + "s";
-  }
-
-  function debounce(fn, ms) {
-    let t;
-    return function (...args) {
-      clearTimeout(t);
-      t = setTimeout(() => fn.apply(this, args), ms);
-    };
+    const m = Math.floor(s / 60);
+    if (m < 60) return m + "m " + Math.floor(s % 60) + "s";
+    const h = Math.floor(m / 60);
+    if (h < 48) return h + "h " + (m % 60) + "m";
+    return Math.floor(h / 24) + "d " + (h % 24) + "h";
   }
 
   // ─── Tiny safe inline Markdown renderer ──────────────────────────────────────
@@ -228,10 +298,11 @@
   }
 
   // ─── Toast notification ───────────────────────────────────────────────────────
-  function showToast(msg, durationMs) {
-    durationMs = durationMs || 2200;
-    let el = document.createElement("div");
-    el.className = "lmf-toast";
+  function showToast(msg, isError) {
+    $$(".lmf-toast").forEach(t => t.remove());
+    const el = document.createElement("div");
+    el.className = "lmf-toast" + (isError ? " lmf-toast--error" : "");
+    el.setAttribute("role", isError ? "alert" : "status");
     el.textContent = msg;
     document.body.appendChild(el);
     // Force reflow so the transition fires.
@@ -240,66 +311,41 @@
     setTimeout(() => {
       el.classList.remove("lmf-toast--show");
       setTimeout(() => el.remove(), 300);
-    }, durationMs);
+    }, isError ? 6000 : 2200);
   }
+  const showError = (what, err) => showToast(`${what}: ${err && err.message ? err.message : err}`, true);
 
   // ─── Column picker state ─────────────────────────────────────────────────────
   const ColumnPicker = {
-    _default: ["name", "status", "started", "duration"],
-    _optional: ["id", "end_time"],
-
+    _builtin: [
+      { id: "name", label: "Name", locked: true, order: "attributes.run_name" },
+      { id: "status", label: "Status", order: "attributes.status" },
+      { id: "started", label: "Started", order: "attributes.start_time" },
+      { id: "duration", label: "Duration" },
+      { id: "id", label: "Run ID" },
+      { id: "end_time", label: "Ended", order: "attributes.end_time" },
+    ],
     _key(expID) { return `litemlflow.columns.${expID}`; },
+    _saved(expID) {
+      const v = Prefs.getJSON(this._key(expID), null);
+      return Array.isArray(v) ? v : null;
+    },
 
-    load(expID, extras) {
-      // extras = [{id: "metric.loss", label: "loss", kind: "metric"}, ...]
-      let saved;
-      try { saved = JSON.parse(localStorage.getItem(this._key(expID))); } catch {}
-      if (!Array.isArray(saved)) {
-        saved = [...this._default, ...this._optional];
-      }
-      const all = [
-        ...this._default.map(id => ({ id, label: id, kind: "default", locked: true })),
-        ...this._optional.map(id => ({ id, label: id.replace("_", " "), kind: "optional" })),
-        ...(extras || []),
-      ];
-      return all.map(c => ({ ...c, enabled: saved.includes(c.id) || c.locked }));
+    // extras: [{id: "metric.loss", label: "loss", kind: "metric", order}, ...]
+    // autoIDs: extras to show until the user picks columns.
+    load(expID, extras, autoIDs) {
+      const on = this._saved(expID) || ["name", "status", "started", "duration", ...autoIDs];
+      return [...this._builtin.map(c => ({ ...c, kind: "" })), ...extras]
+        .map(c => ({ ...c, enabled: !!c.locked || on.includes(c.id) }));
     },
 
     save(expID, cols) {
-      const enabled = cols.filter(c => c.enabled).map(c => c.id);
-      localStorage.setItem(this._key(expID), JSON.stringify(enabled));
+      // Keep picks that are not on screen now (filtered-out runs, later pages).
+      const shown = new Set(cols.map(c => c.id));
+      const hidden = (this._saved(expID) || []).filter(id => !shown.has(id));
+      Prefs.setJSON(this._key(expID), [...cols.filter(c => c.enabled).map(c => c.id), ...hidden]);
     },
   };
-
-  // ─── Chart ───────────────────────────────────────────────────────────────────
-  function simpleChart(key, points, downsampledFrom) {
-    if (!points.length) return "";
-    const W = 800, H = 200, pad = 30;
-    const vals = points.map(p => p.value);
-    const ts = points.map(p => p.timestamp);
-    const tmin = Math.min(...ts), tmax = Math.max(...ts);
-    const vmin = Math.min(...vals), vmax = Math.max(...vals);
-    const tspan = Math.max(tmax - tmin, 1), vspan = Math.max(vmax - vmin, Math.abs(vmax) || 1);
-    const xy = points.map(p => {
-      const x = pad + ((p.timestamp - tmin) / tspan) * (W - 2 * pad);
-      const y = H - pad - ((p.value - vmin) / vspan) * (H - 2 * pad);
-      return [x, y];
-    });
-    const d = xy.map(([x, y], i) => (i === 0 ? "M" : "L") + x.toFixed(1) + "," + y.toFixed(1)).join("");
-    let dsNote = "";
-    if (downsampledFrom != null && downsampledFrom > points.length) {
-      dsNote = ` <span style="color:var(--fg-muted);font-size:0.85em">(showing ${points.length} of ${downsampledFrom} points, LTTB)</span>`;
-    }
-    return `
-      <div class="card" style="padding:8px 12px">
-        <strong>${escapeHTML(key)}</strong>${dsNote} <span style="color:var(--fg-muted)">(min ${vmin.toPrecision(4)}, max ${vmax.toPrecision(4)})</span>
-        <div class="metric-chart">
-          <svg width="100%" height="100%" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
-            <path d="${d}" fill="none" stroke="var(--accent)" stroke-width="1.5" />
-          </svg>
-        </div>
-      </div>`;
-  }
 
   // ─── Keyboard shortcuts ───────────────────────────────────────────────────────
   const Shortcuts = {
@@ -325,16 +371,20 @@
         CommandPalette.open();
         return;
       }
-      if (this._isTyping()) return;
+      if (mod || e.altKey || this._isTyping()) return;
 
       const key = e.key;
+      // An open dialog owns the keyboard; Escape is handled in App.init.
+      if ($(".modal-backdrop")) return;
 
       // Handle chord second
       if (this._chordFirst === "g") {
         clearTimeout(this._chordTimer);
         this._chordFirst = null;
         if (key === "e") { location.hash = "#/experiments"; return; }
+        if (key === "t") { location.hash = "#/traces"; return; }
         if (key === "p") { location.hash = "#/prompts"; return; }
+        if (key === "d") { location.hash = "#/datasets"; return; }
         if (key === "h") { location.hash = "#/about"; return; }
       }
 
@@ -374,26 +424,20 @@
       return $$("[data-row-index]", $("#app"));
     },
 
-    _selectedIndex() {
-      const sel = $("[data-selected]", $("#app"));
-      if (!sel) return -1;
-      return parseInt(sel.getAttribute("data-row-index"), 10);
-    },
-
+    // Position in document order: data-row-index repeats across grouped tables.
     _moveSelection(delta) {
-      const rows = this._getRows();
+      const rows = this._getRows().filter(r => r.offsetParent !== null);
       if (!rows.length) return;
-      let idx = this._selectedIndex();
-      idx = Math.max(0, Math.min(rows.length - 1, idx + delta));
+      const cur = rows.findIndex(r => r.hasAttribute("data-selected"));
+      const idx = Math.max(0, Math.min(rows.length - 1, cur + delta));
       rows.forEach(r => r.removeAttribute("data-selected"));
-      const target = rows.find(r => parseInt(r.getAttribute("data-row-index"), 10) === idx);
-      if (target) {
-        target.setAttribute("data-selected", "");
-        target.scrollIntoView({ block: "nearest" });
-      }
+      rows[idx].setAttribute("data-selected", "");
+      rows[idx].scrollIntoView({ block: "nearest" });
     },
 
     _activateSelected() {
+      // Enter on a focused control belongs to that control.
+      if (document.activeElement && document.activeElement.closest("a, button, summary, [tabindex]")) return;
       const sel = $("[data-selected]", $("#app"));
       if (sel) sel.click();
     },
@@ -418,16 +462,18 @@
       el.className = "shortcut-overlay";
       el.id = "shortcut-overlay";
       el.innerHTML = `
-        <div class="shortcut-modal">
+        <div class="shortcut-modal" role="dialog" aria-modal="true" aria-label="Keyboard shortcuts">
           <div class="shortcut-modal-header">
             <strong>Keyboard shortcuts</strong>
-            <button class="modal-close" id="shortcut-close">✕</button>
+            <button class="modal-close" id="shortcut-close" aria-label="Close">✕</button>
           </div>
           <table class="shortcut-table">
             <tbody>
               <tr><td><kbd>?</kbd></td><td>Show this help</td></tr>
               <tr><td><kbd>g</kbd> <kbd>e</kbd></td><td>Go to Experiments</td></tr>
+              <tr><td><kbd>g</kbd> <kbd>t</kbd></td><td>Go to Traces</td></tr>
               <tr><td><kbd>g</kbd> <kbd>p</kbd></td><td>Go to Prompts</td></tr>
+              <tr><td><kbd>g</kbd> <kbd>d</kbd></td><td>Go to Datasets</td></tr>
               <tr><td><kbd>g</kbd> <kbd>h</kbd></td><td>Go to About</td></tr>
               <tr><td><kbd>j</kbd> / <kbd>k</kbd></td><td>Move selection down / up</td></tr>
               <tr><td><kbd>Enter</kbd></td><td>Open selected row</td></tr>
@@ -463,11 +509,17 @@
 
     _staticCmds: [
       { label: "Go to: experiments",   action: () => { location.hash = "#/experiments"; } },
-      { label: "Go to: prompts",        action: () => { location.hash = "#/prompts"; } },
+      { label: "Go to: traces",        action: () => { location.hash = "#/traces"; } },
+      { label: "Go to: prompts",       action: () => { location.hash = "#/prompts"; } },
+      { label: "Go to: datasets",      action: () => { location.hash = "#/datasets"; } },
+      { label: "Go to: dashboards",    action: () => { location.hash = "#/dashboards"; } },
+      { label: "Go to: analytics",     action: () => { location.hash = "#/analytics"; } },
+      { label: "Go to: webhooks",      action: () => { location.hash = "#/webhooks"; } },
+      { label: "Go to: federation",    action: () => { location.hash = "#/federation"; } },
       { label: "Toggle theme",          action: () => { $("#theme-toggle").click(); } },
       { label: "Open API: /metrics",    action: () => { window.open("/metrics", "_blank"); } },
       { label: "Open API: /version",    action: () => { window.open("/version", "_blank"); } },
-      { label: "Copy: tracking URI",    action: () => { navigator.clipboard.writeText(location.origin).catch(() => {}); } },
+      { label: "Copy: tracking URI",    action: () => copyText(location.origin, "Tracking URI copied") },
     ],
 
     _ensure() {
@@ -476,8 +528,8 @@
       el.className = "palette-overlay";
       el.id = "palette-overlay";
       el.innerHTML = `
-        <div class="palette-modal">
-          <input type="text" id="palette-input" placeholder="Search commands or experiments…" autocomplete="off" />
+        <div class="palette-modal" role="dialog" aria-modal="true" aria-label="Search">
+          <input type="text" id="palette-input" placeholder="Search experiments, runs, prompts…" aria-label="Search" autocomplete="off" />
           <label class="palette-fed" title="Search across federated peers (slower)">
             <input type="checkbox" id="palette-federated" /> Federated
           </label>
@@ -522,6 +574,7 @@
     },
 
     async _search(query) {
+      const seq = this._seq = (this._seq || 0) + 1;
       // Static commands are filtered client-side; server hits are already
       // matched by the server (on fields the label may not show, e.g. ids).
       const ql = (query || "").toLowerCase();
@@ -533,10 +586,6 @@
         try {
           // Use the new /api/v1/search endpoint for cross-entity search
           const qs = new URLSearchParams({ q: query, kind: "all" });
-          // Also pass known prompts so the server can filter them
-          let knownPrompts = [];
-          try { knownPrompts = JSON.parse(localStorage.getItem("litemlflow.knownPrompts")) || []; } catch {}
-          if (knownPrompts.length) qs.set("names", knownPrompts.slice(0, 20).join(","));
           const fedBox = $("#palette-federated");
           if (fedBox && fedBox.checked) qs.set("federated", "1");
           const data = await fetchJSON(`/api/v1/search?${qs}`);
@@ -585,10 +634,13 @@
               _badge: "",
             });
           }
-        } catch {}
+        } catch (err) {
+          items.unshift({ label: `Search failed: ${err.message}`, action: () => {}, _badge: "" });
+        }
+        if (seq !== this._seq) return; // a newer query is already running
       }
 
-      this._items = items.slice(0, 10);
+      this._items = items.slice(0, 12);
       this._cursor = 0;
       this._render();
     },
@@ -602,7 +654,7 @@
       $$(".palette-item", list).forEach(li => {
         li.addEventListener("mouseenter", () => {
           this._cursor = parseInt(li.dataset.idx, 10);
-          this._render();
+          $$(".palette-item", list).forEach(x => x.classList.toggle("palette-item--active", x === li));
         });
         li.addEventListener("click", () => {
           this._cursor = parseInt(li.dataset.idx, 10);
@@ -773,7 +825,7 @@
           for (const removed of rm.removedNodes) {
             if (removed === backdrop) {
               const prev = previousFocus.get(backdrop);
-              if (prev && typeof prev.focus === "function") {
+              if (prev && prev.isConnected && typeof prev.focus === "function") {
                 try { prev.focus(); } catch {}
               }
               removalObserver.disconnect();
@@ -813,23 +865,14 @@
           wrap.remove();
           resolve(result);
         };
+        wrap._dismiss = () => close(false);
         wrap.addEventListener("click", (e) => {
           if (e.target === wrap) close(false);
         });
         wrap.querySelector("[data-modal-cancel]").addEventListener("click", () => close(false));
         wrap.querySelector("[data-modal-ok]").addEventListener("click", () => close(true));
-        // Wire Escape locally so we can resolve(false) — the global Escape
-        // handler in App.init also closes top backdrop, but won't surface
-        // a value through our promise.
-        wrap.addEventListener("keydown", (e) => {
-          if (e.key === "Escape") {
-            e.stopPropagation();
-            close(false);
-          } else if (e.key === "Enter" && document.activeElement.tagName !== "TEXTAREA") {
-            e.preventDefault();
-            close(true);
-          }
-        });
+        // No Enter handler: the focused button takes it. The first button is
+        // Cancel, so a stray Enter never confirms a deletion.
       });
     };
 
@@ -857,19 +900,37 @@
           wrap.remove();
           resolve(result);
         };
+        wrap._dismiss = () => close(null);
         wrap.addEventListener("click", (e) => {
           if (e.target === wrap) close(null);
         });
         wrap.querySelector("[data-modal-cancel]").addEventListener("click", () => close(null));
         wrap.querySelector("[data-modal-ok]").addEventListener("click", () => close(input.value));
         input.addEventListener("keydown", (e) => {
-          if (e.key === "Escape") { e.stopPropagation(); close(null); }
-          else if (e.key === "Enter") { e.preventDefault(); close(input.value); }
+          if (e.key === "Enter") { e.preventDefault(); close(input.value); }
         });
       });
     };
 
-    return { init, confirm, prompt };
+    // Shows a value the server reveals only once. No dismissal by a stray click.
+    const secret = ({ title, message, secret: value }) => new Promise(resolve => {
+      const wrap = document.createElement("div");
+      wrap.className = "modal-backdrop";
+      wrap.innerHTML = `
+        <div class="card modal" style="max-width:520px">
+          <h2 class="u-mt-0">${escapeHTML(title)}</h2>
+          <p class="u-muted-sm">${escapeHTML(message)}</p>
+          <pre class="secret-value">${escapeHTML(value)}</pre>
+          <div class="u-row-end"><button data-copy class="btn-primary">Copy</button><button data-done>Done</button></div>
+        </div>`;
+      document.body.appendChild(wrap);
+      const close = () => { wrap.remove(); resolve(); };
+      wrap._dismiss = close;
+      wrap.querySelector("[data-copy]").addEventListener("click", () => copyText(value, "Secret copied"));
+      wrap.querySelector("[data-done]").addEventListener("click", close);
+    });
+
+    return { init, confirm, prompt, secret };
   })();
 
   // ─── Prefs namespace (Tier 1 / B3 follow-up) ────────────────────────────────
@@ -901,7 +962,10 @@
 
   // ─── Main App ─────────────────────────────────────────────────────────────────
   const App = {
-    cache: { experiments: null, runs: {}, runData: {} },
+    _cleanup: [],
+
+    // Register work to undo when the current page is left (timers, listeners).
+    onLeave(fn) { this._cleanup.push(fn); },
 
     init() {
       // Modal a11y observer (focus trap + role=dialog + restore-focus).
@@ -939,8 +1003,9 @@
         if (backdrops.length) {
           // Close the topmost (last-added) so a nested confirm doesn't
           // wipe the parent.
-          backdrops[backdrops.length - 1].remove();
-          e.stopPropagation();
+          const top = backdrops[backdrops.length - 1];
+          if (top._dismiss) top._dismiss(); else top.remove();
+          e.stopImmediatePropagation();
         }
       });
 
@@ -949,9 +1014,13 @@
       // never lights up on first paint. Single fetch, both consumers.
       Features.init().then(() => {
         $("#version").textContent = (Features._cache._version) || "dev";
-        // Re-evaluate workspace nav visibility now that flags are known.
-        const wsLink = $('header nav a[href="#/workspaces"]');
-        if (wsLink && !Features.multiTenant()) wsLink.style.display = "none";
+        $("#nav-workspaces").hidden = !Features.multiTenant();
+        // Without the selector nobody could leave a workspace remembered from
+        // an earlier multi-tenant setup.
+        if (!Features.multiTenant() && Workspace.get() !== "default") {
+          Workspace.set("default");
+          this.route();
+        }
         // Workspace selector is gated on multi_tenant; init AFTER the
         // flags have resolved so the gate sees the real value.
         WorkspaceSelector.init();
@@ -960,10 +1029,28 @@
       // Keyboard shortcuts
       Shortcuts.init();
 
+      // "More" menu: close after a choice, on outside click and on Escape.
+      document.addEventListener("click", e => {
+        $$("details.menu[open]").forEach(d => {
+          if (!d.contains(e.target) || e.target.closest("a")) d.open = false;
+        });
+      });
+      document.addEventListener("keydown", e => {
+        if (e.key === "Escape") $$("details.menu[open]").forEach(d => { d.open = false; $("summary", d).focus(); });
+      });
+
+      // Sticky table headers sit right under the app header, whatever its height.
+      const header = $(".app-header");
+      new ResizeObserver(() => {
+        document.documentElement.style.setProperty("--header-h", header.offsetHeight + "px");
+      }).observe(header);
+
       // Hash-based router
       window.addEventListener("hashchange", () => this.route());
       this.route();
     },
+
+    title(t) { document.title = t ? `${t} · LiteMLflow` : "LiteMLflow"; },
 
     route() {
       const hash = (window.location.hash || "#/experiments").slice(1);
@@ -972,8 +1059,28 @@
       // run route never match once a query is present.
       const path = hash.split("?")[0];
       const dec = (s) => { try { return decodeURIComponent(s); } catch { return s; } };
-      const main = $("#app");
+
+      this._cleanup.splice(0).forEach(fn => fn());
+      $$(".modal-backdrop").forEach(m => { if (m._dismiss) m._dismiss(); else m.remove(); });
+
+      // Every page gets a fresh #app. A slow response for the page just left
+      // then writes into a detached node; `main.isConnected` tells it to stop.
+      const old = $("#app");
+      const main = old.cloneNode(false);
       main.innerHTML = '<div class="loading">Loading…</div>';
+      old.replaceWith(main);
+      if (path !== this._path) window.scrollTo(0, 0);
+      this._path = path;
+
+      const section = path.split("/")[1] || "experiments";
+      $$(".app-header nav a").forEach(a => {
+        const on = a.getAttribute("href") === "#/" + section;
+        a.classList.toggle("active", on);
+        if (on) a.setAttribute("aria-current", "page"); else a.removeAttribute("aria-current");
+      });
+      const more = $("#nav-more");
+      more.classList.toggle("active", !!$("a.active", more));
+      this.title(section[0].toUpperCase() + section.slice(1));
 
       // Remove stale bulk bar
       const bar = $("#bulk-action-bar");
@@ -991,6 +1098,9 @@
       if (runMatch)        return this.renderRun(parseInt(runMatch[1], 10), runMatch[2]);
       if (cmpMatch)        return this.renderCompare(parseInt(cmpMatch[1], 10));
       if (expMatch)        return this.renderExperiment(parseInt(expMatch[1], 10));
+      const traceMatch = path.match(/^\/traces\/([^/]+)$/);
+      if (traceMatch)      return this.renderTrace(dec(traceMatch[1]));
+      if (path.startsWith("/traces")) return this.renderTraces();
       if (promptMatch)     return this.renderPromptDetail(dec(promptMatch[1]));
       if (wsMembersMatch)  return this.renderWorkspaceMembers(dec(wsMembersMatch[1]));
       if (dashMatch)       return this.renderDashboard(dec(dashMatch[1]));
@@ -1015,19 +1125,21 @@
       const main = $("#app");
       try {
         const [data, projectsRes] = await Promise.all([
-          fetchJSON("/api/2.0/mlflow/experiments/search?max_results=1000"),
+          fetchExperiments(),
           // Projects endpoint is best-effort — older servers won't have it.
           fetchJSON("/api/v1/projects").catch(() => ({ projects: [] })),
         ]);
-        const exps = (data.experiments || []).filter(e => e.lifecycle_stage === "active");
+        if (!main.isConnected) return;
+        const exps = data;
         if (exps.length === 0) {
           main.innerHTML = `
             <h1>Experiments</h1>
             <div class="empty card">No experiments yet. Log one from Python:<br/>
               <pre style="text-align:left">import mlflow
 mlflow.set_tracking_uri("${location.origin}")
-mlflow.create_experiment("first-experiment")
-mlflow.log_metric("loss", 0.42)</pre>
+mlflow.set_experiment("first-experiment")
+with mlflow.start_run():
+    mlflow.log_metric("loss", 0.42)</pre>
             </div>`;
           return;
         }
@@ -1053,9 +1165,11 @@ mlflow.log_metric("loss", 0.42)</pre>
           return Array.from(set).sort();
         })();
 
-        const filteredExps = projectFilter === ""
-          ? exps
-          : exps.filter(e => projectOf(e) === projectFilter);
+        // The remembered project may have been renamed or emptied since.
+        if (projectFilter && projectFilter !== "__none__" && !knownProjects.includes(projectFilter)) {
+          projectFilter = "";
+          localStorage.removeItem(filterKey);
+        }
 
         const rowHTML = (e, i) => {
           const proj = projectOf(e);
@@ -1065,7 +1179,7 @@ mlflow.log_metric("loss", 0.42)</pre>
               <td class="mono">${e.experiment_id}</td>
               <td>
                 <a href="#/experiments/${e.experiment_id}">${escapeHTML(e.name)}</a>
-                ${proj ? ` <span class="proj-pill" title="Project">${escapeHTML(proj)}</span>` : ""}
+                ${proj && !(groupBy === "project" && !projectFilter) ? ` <span class="proj-pill" title="Project">${escapeHTML(proj)}</span>` : ""}
                 <button class="proj-move-btn" data-move-id="${e.experiment_id}" data-current-proj="${escapeHTML(proj)}" title="Assign or change project">${proj ? "Move…" : "+ Project"}</button>
               </td>
               <td>${formatTime(e.creation_time)}</td>
@@ -1074,13 +1188,11 @@ mlflow.log_metric("loss", 0.42)</pre>
             </tr>`;
         };
 
-        const renderRows = () => filteredExps.map(rowHTML).join("");
-
         // Group sections (one <table> per project) when groupBy === 'project'.
         // When a filter is active we always render flat (only one bucket would show).
         const renderGrouped = () => {
           const buckets = new Map();
-          filteredExps.forEach(e => {
+          finalExps.forEach(e => {
             const p = projectOf(e);
             if (!buckets.has(p)) buckets.set(p, []);
             buckets.get(p).push(e);
@@ -1096,9 +1208,9 @@ mlflow.log_metric("loss", 0.42)</pre>
             const rows = list.map(rowHTML).join("");
             return `
               <h2 class="proj-heading">${escapeHTML(heading)} <span class="proj-count">${list.length}</span></h2>
-              <div class="card" style="padding:0; margin-bottom:18px;">
-                <table>
-                  <thead><tr><th style="width:60px">ID</th><th>Name</th><th>Created</th><th>Updated</th><th>Tags</th></tr></thead>
+              <div class="card table-card" style="margin-bottom:18px">
+                <table class="exp-table">
+                  <thead><tr><th>ID</th><th>Name</th><th>Created</th><th>Updated</th><th>Tags</th></tr></thead>
                   <tbody>${rows}</tbody>
                 </table>
               </div>`;
@@ -1132,23 +1244,19 @@ mlflow.log_metric("loss", 0.42)</pre>
         main.innerHTML = `
           <div class="toolbar">
             <h1 style="margin:0">Experiments</h1>
-            <button id="new-project-btn" class="btn-primary" title="Create a new project">+ New project</button>
-            <div class="proj-toggle" role="tablist" aria-label="Group by">
+            <input type="search" id="exp-search" placeholder="Filter by name…" aria-label="Filter experiments by name" />
+            <span class="spacer"></span>
+            <div class="proj-toggle" role="group" aria-label="Group by">
               <button data-mode="project" class="${groupBy === "project" ? "active" : ""}" title="Group by project">By project</button>
               <button data-mode="flat" class="${groupBy === "flat" ? "active" : ""}" title="Flat list">Flat</button>
             </div>
-            <input type="search" id="exp-search" placeholder="Filter by name…" />
+            <button id="new-project-btn" title="Group experiments under a project name (the lmf.project tag)">New project</button>
           </div>
-          <p style="color:var(--fg-muted);font-size:13px;margin:0 0 4px">
-            Group experiments into projects with a single click. Each "project" is the
-            <code>lmf.project</code> tag on an experiment — assign it via the <strong>Move…</strong>
-            or <strong>+ Project</strong> button on each row.
-          </p>
-          <div class="proj-chip-row">${chipsHTML}</div>
+          ${knownProjects.length ? `<div class="proj-chip-row">${chipsHTML}</div>` : ""}
           <div id="exp-list">
             ${(groupBy === "project" && projectFilter === "") ? renderGrouped() : `
-              <div class="card" style="padding:0">
-                <table>
+              <div class="card table-card">
+                <table class="exp-table">
                   <thead><tr><th>ID</th><th>Name</th><th>Created</th><th>Updated</th><th>Tags</th></tr></thead>
                   <tbody id="exp-tbody">${finalRows}</tbody>
                 </table>
@@ -1161,7 +1269,7 @@ mlflow.log_metric("loss", 0.42)</pre>
             const mode = btn.dataset.mode;
             if (mode === groupBy) return;
             localStorage.setItem(groupKey, mode);
-            App.renderExperiments();
+            App.route();
           });
         });
 
@@ -1171,7 +1279,7 @@ mlflow.log_metric("loss", 0.42)</pre>
             const v = chip.dataset.projFilter;
             if (v === projectFilter) return;
             localStorage.setItem(filterKey, v);
-            App.renderExperiments();
+            App.route();
           });
         });
 
@@ -1215,381 +1323,453 @@ mlflow.log_metric("loss", 0.42)</pre>
           });
         });
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed to load: ${errText(err)}</div>`;
       }
     },
 
-    // ── Experiment detail (runs table + bulk select + columns picker + share) ──
+    // ── Experiment detail: runs explorer ─────────────────────────────────────
+    //
+    // Filter, order and the deleted view live in the URL, so a link shows the
+    // same rows to whoever opens it. Sorting and filtering happen on the
+    // server and cover every run, not only the loaded page.
     async renderExperiment(expID) {
       const main = $("#app");
       BulkSelect.reset(expID);
+      const PAGE = 100;
       const STARRED_TAG = "lmf.starred";
       const starredFirstKey = "litemlflow.runs.starredFirst";
-      let starredFirst = localStorage.getItem(starredFirstKey) !== "false";
+      const viewModeKey = `litemlflow.exp.${expID}.viewMode`;
+      const url = hashQuery();
+      const state = {
+        filter: url.get("filter") || "",
+        order: url.get("order") || "",
+        deleted: url.get("view") === "deleted",
+        starredFirst: localStorage.getItem(starredFirstKey) !== "false",
+        view: localStorage.getItem(viewModeKey) === "timeline" ? "timeline" : "list",
+        runs: [], next: "", pages: 0,
+      };
+      const alive = () => main.isConnected;
 
+      const quoteKey = k => (k.includes("`") ? `"${k}"` : `\`${k}\``);
+      // Plain words search run names; anything with an operator is a filter.
+      const toFilter = text => {
+        const t = text.trim();
+        if (!t) return "";
+        if (/[=<>]|\s(i?like|in|between)\s/i.test(t)) return t;
+        return `attributes.run_name ILIKE '%${t.replace(/'/g, "''")}%'`;
+      };
+      const query = token => {
+        const order = [];
+        if (state.starredFirst && !state.deleted) order.push(`tags.\`${STARRED_TAG}\` DESC`);
+        if (state.order) order.push(state.order);
+        else if (order.length) order.push("attributes.start_time DESC");
+        return {
+          experiment_ids: [String(expID)], max_results: PAGE, filter: toFilter(state.filter), order_by: order,
+          run_view_type: state.deleted ? "DELETED_ONLY" : "ACTIVE_ONLY",
+          ...(token ? { page_token: token } : {}),
+        };
+      };
+      const search = token => postJSON("/api/2.0/mlflow/runs/search", query(token));
+
+      let e;
       try {
-        const [exp, runsRes] = await Promise.all([
-          fetchJSON(`/api/2.0/mlflow/experiments/get?experiment_id=${expID}`),
-          fetchJSON(`/api/2.0/mlflow/runs/search`, {
-            method: "POST",
-            body: JSON.stringify({ experiment_ids: [String(expID)], max_results: 200 }),
-          }),
-        ]);
-        const e = exp.experiment;
-        let runs = runsRes.runs || [];
-
-        const isStarred = r => (r.data && r.data.tags || []).some(t => (t.key || t.Key) === STARRED_TAG && (t.value || t.Value) === "true");
-
-        const sortRuns = list => {
-          if (!starredFirst) return list;
-          return [...list].sort((a, b) => {
-            const as = isStarred(a) ? 0 : 1;
-            const bs = isStarred(b) ? 0 : 1;
-            return as - bs;
-          });
-        };
-
-        // Collect all param and metric keys from runs for the column picker
-        const paramKeys = [...new Set(runs.flatMap(r => (r.data.params || []).map(p => p.key)))].sort();
-        const metricKeys = [...new Set(runs.flatMap(r => (r.data.metrics || []).map(m => m.key)))].sort();
-        const extraCols = [
-          ...paramKeys.map(k => ({ id: "param." + k, label: k, kind: "param" })),
-          ...metricKeys.map(k => ({ id: "metric." + k, label: k, kind: "metric" })),
-        ];
-        let cols = ColumnPicker.load(expID, extraCols);
-
-        // T2.10: cells render WITHOUT inline `onclick=` attributes. Click
-        // handling is delegated to a single listener on #exp-tbody (wired
-        // below), which navigates when the click landed on a non-button,
-        // non-input cell of a row that carries data-run-id. This drops
-        // ~200 strings per render (200 runs × 6+ cols) and removes the
-        // string-interpolated event-handler smell.
-        const buildRows = () => sortRuns(runs).map((r, i) => {
-          const info = r.info, data = r.data;
-          const cells = cols.filter(c => c.enabled).map(c => {
-            let cell = "";
-            switch (c.id) {
-              case "id":      cell = `<td class="mono">${info.run_id.slice(0, 8)}</td>`; break;
-              case "name":    cell = `<td>${escapeHTML(info.run_name || "—")}</td>`; break;
-              case "status":  cell = `<td><span class="status-pill status-${info.status}">${info.status}</span></td>`; break;
-              case "started": cell = `<td>${formatTime(info.start_time)}</td>`; break;
-              case "duration":cell = `<td>${info.end_time ? formatDuration(info.end_time - info.start_time) : "—"}</td>`; break;
-              case "end_time":cell = `<td>${info.end_time ? formatTime(info.end_time) : "—"}</td>`; break;
-              default: {
-                if (c.id.startsWith("param.")) {
-                  const key = c.id.slice(6);
-                  const found = (data.params || []).find(p => p.key === key);
-                  cell = `<td class="mono">${escapeHTML(found ? found.value : "—")}</td>`;
-                } else if (c.id.startsWith("metric.")) {
-                  const key = c.id.slice(7);
-                  const found = (data.metrics || []).find(m => m.key === key);
-                  cell = `<td class="numeric">${found ? found.value.toPrecision(4) : "—"}</td>`;
-                } else {
-                  cell = `<td>&mdash;</td>`;
-                }
-              }
-            }
-            return cell;
-          }).join("");
-          const checked = BulkSelect.has(info.run_id) ? "checked" : "";
-          const starMark = isStarred(r) ? '<span class="star-icon" title="Starred">&#9733;</span> ' : "";
-          // Inject star into the rendered "name" cell if the column is enabled.
-          const cellsWithStar = cols.filter(c => c.enabled).find(c => c.id === "name")
-            ? cells.replace(
-                `>${escapeHTML(info.run_name || "—")}</td>`,
-                `>${starMark}${escapeHTML(info.run_name || "—")}</td>`
-              )
-            : cells;
-          return `<tr data-row-index="${i}" data-run-id="${info.run_id}" data-href="#/experiments/${expID}/runs/${info.run_id}">
-            <td class="bulk-col"><input type="checkbox" class="bulk-cb" data-run-id="${info.run_id}" ${checked} /></td>
-            ${cellsWithStar}
-          </tr>`;
-        }).join("");
-
-        const buildHeader = () => cols.filter(c => c.enabled).map(c => {
-          const labels = { id: "ID", name: "Name", status: "Status", started: "Started", duration: "Duration", end_time: "Ended" };
-          return `<th>${escapeHTML(labels[c.id] || c.label)}</th>`;
-        }).join("");
-
-        const colCount = () => cols.filter(c => c.enabled).length + 1; // +1 for checkbox
-
-        const renderTable = () => {
-          const tbody = $("#exp-tbody");
-          const thead = $("#exp-thead-cols");
-          if (tbody) tbody.innerHTML = buildRows() || `<tr><td colspan="${colCount()}" class="empty">No runs yet.</td></tr>`;
-          if (thead) thead.innerHTML = buildHeader();
-          // T2.10: install a single delegated click handler that navigates
-          // when the click lands on a non-button, non-input cell of a row
-          // that carries data-href. Replaces ~200 inline `onclick=` strings
-          // (200 runs × 6+ cols) per render.
-          if (tbody && !tbody._lmfRowClickWired) {
-            tbody.addEventListener("click", (ev) => {
-              const t = ev.target;
-              // Skip clicks that originated on interactive children — let
-              // the native handlers fire (checkbox, links, action buttons).
-              if (t.closest("button, a, input")) return;
-              const row = t.closest("[data-href]");
-              if (!row) return;
-              location.hash = row.dataset.href;
-            });
-            tbody._lmfRowClickWired = true;
-          }
-        };
-
-        // View mode: "list" (default) or "timeline". Persisted per experiment.
-        const viewModeKey = `litemlflow.exp.${expID}.viewMode`;
-        let viewMode = localStorage.getItem(viewModeKey) || "list";
-
-        main.innerHTML = `
-          <div class="crumbs"><a href="#/experiments">Experiments</a> / ${escapeHTML(e.name)}</div>
-          <div style="display:flex;align-items:center;gap:10px;margin-bottom:8px">
-            <h1 style="margin:0;flex:1">${escapeHTML(e.name)}</h1>
-            <button id="exp-clone-btn" title="Clone this experiment">Clone</button>
-            <button id="share-exp-btn" class="btn-ghost" title="Copy link">🔗 Share</button>
-          </div>
-          <div class="card">
-            <div class="kv-table">
-              <table>
-                <tr><td>ID</td><td class="mono">${e.experiment_id}</td></tr>
-                <tr><td>Artifact location</td><td class="mono">${escapeHTML(e.artifact_location)}</td></tr>
-                <tr><td>Created</td><td>${formatTime(e.creation_time)}</td></tr>
-                <tr><td>Lifecycle</td><td>${e.lifecycle_stage}</td></tr>
-              </table>
-            </div>
-          </div>
-          <div style="display:flex;align-items:center;gap:12px;margin:12px 0 6px">
-            <h2 style="margin:0;flex:1">Runs (${runs.length})</h2>
-            <div class="proj-toggle" role="tablist" aria-label="View mode">
-              <button data-view="list" class="${viewMode === "list" ? "active" : ""}" title="Table view">List</button>
-              <button data-view="timeline" class="${viewMode === "timeline" ? "active" : ""}" title="Gantt-style timeline">Timeline</button>
-            </div>
-            <label style="font-size:12px;color:var(--fg-muted);display:flex;align-items:center;gap:4px;cursor:pointer" id="starred-first-label">
-              <input type="checkbox" id="starred-first-cb" ${starredFirst ? "checked" : ""}/>
-              Starred first
-            </label>
-            <div style="position:relative" id="cols-btn-wrap">
-              <button id="cols-btn" style="font-size:12px;padding:4px 10px">Columns</button>
-              <div id="cols-dropdown" class="cols-dropdown" style="display:none"></div>
-            </div>
-          </div>
-          <div id="runs-list-view" class="card" style="padding:0;${viewMode === "list" ? "" : "display:none"}">
-            <table>
-              <thead>
-                <tr>
-                  <th class="bulk-col"><input type="checkbox" id="bulk-all" title="Select all" /></th>
-                  <span id="exp-thead-cols"></span>
-                </tr>
-              </thead>
-              <tbody id="exp-tbody"></tbody>
-            </table>
-          </div>
-          <div id="runs-timeline-view" style="${viewMode === "timeline" ? "" : "display:none"}"></div>`;
-
-        const renderTimeline = () => {
-          const wrap = $("#runs-timeline-view");
-          if (!wrap) return;
-          if (runs.length === 0) {
-            wrap.innerHTML = `<div class="empty card">No runs yet.</div>`;
-            return;
-          }
-          // Find time bounds across all runs. Guard against degenerate
-          // inputs (no positive start times, all-equal times) so the bar
-          // computations never produce Infinity / NaN.
-          const now = Date.now();
-          const sts = runs.map(r => r.info.start_time).filter(t => t > 0);
-          if (sts.length === 0) {
-            wrap.innerHTML = `<div class="empty card">Runs have no start_time set yet.</div>`;
-            return;
-          }
-          const ets = runs.map(r => r.info.end_time || now);
-          const minT = Math.min(...sts);
-          const maxT = Math.max(...ets);
-          const span = Math.max(1, maxT - minT);
-          const bars = sortRuns(runs).map(r => {
-            const st = r.info.start_time;
-            const et = r.info.end_time || now;
-            const left = ((st - minT) / span) * 100;
-            const width = Math.max(0.4, ((et - st) / span) * 100);
-            const dur = formatDuration(et - st);
-            const tip = `${escapeHTML(r.info.run_name || r.info.run_id.slice(0, 8))} • ${r.info.status} • ${dur}`;
-            return `
-              <div class="timeline-row" data-run-id="${r.info.run_id}" title="${tip}">
-                <div class="timeline-name"><a href="#/experiments/${expID}/runs/${r.info.run_id}">${escapeHTML(r.info.run_name || r.info.run_id.slice(0,8))}</a></div>
-                <div class="timeline-track">
-                  <div class="timeline-bar status-${r.info.status}" style="left:${left}%;width:${width}%"></div>
-                </div>
-              </div>`;
-          }).join("");
-          wrap.innerHTML = `
-            <div class="timeline-wrap">
-              <div class="timeline-axis">
-                <div></div>
-                <div class="timeline-axis-ticks">
-                  <span>${formatTime(minT)}</span>
-                  <span>${formatTime((minT + maxT) / 2)}</span>
-                  <span>${formatTime(maxT)}</span>
-                </div>
-              </div>
-              ${bars}
-            </div>`;
-        };
-        if (viewMode === "timeline") renderTimeline();
-
-        renderTable();
-
-        // View-mode toggle (List / Timeline)
-        $$(".proj-toggle button[data-view]", main).forEach(btn => {
-          btn.addEventListener("click", () => {
-            const v = btn.dataset.view;
-            if (v === viewMode) return;
-            viewMode = v;
-            localStorage.setItem(viewModeKey, v);
-            $$(".proj-toggle button[data-view]", main).forEach(b => {
-              b.classList.toggle("active", b.dataset.view === v);
-            });
-            $("#runs-list-view").style.display = v === "list" ? "" : "none";
-            $("#runs-timeline-view").style.display = v === "timeline" ? "" : "none";
-            $("#cols-btn-wrap").style.visibility = v === "list" ? "" : "hidden";
-            $("#starred-first-label").style.visibility = v === "list" ? "" : "hidden";
-            if (v === "timeline") renderTimeline();
-          });
-        });
-        if (viewMode === "timeline") {
-          $("#cols-btn-wrap").style.visibility = "hidden";
-          $("#starred-first-label").style.visibility = "hidden";
-        }
-
-        // Starred-first toggle (re-renders via the same renderTable path)
-        const sfCb = $("#starred-first-cb");
-        if (sfCb) {
-          sfCb.addEventListener("change", () => {
-            starredFirst = sfCb.checked;
-            localStorage.setItem(starredFirstKey, String(starredFirst));
-            renderTable();
-          });
-        }
-
-        // Share button
-        const shareBtn = $("#share-exp-btn");
-        if (shareBtn) {
-          shareBtn.addEventListener("click", () => {
-            navigator.clipboard.writeText(location.href).then(() => showToast("Link copied")).catch(() => prompt("Copy:", location.href));
-          });
-        }
-
-        // Columns dropdown
-        const colsBtn = $("#cols-btn");
-        const colsDrop = $("#cols-dropdown");
-        if (colsBtn && colsDrop) {
-          const renderDropdown = () => {
-            colsDrop.innerHTML = `<div style="font-size:11px;color:var(--fg-muted);padding:6px 10px 2px;font-weight:600;text-transform:uppercase">Toggle columns</div>` +
-              cols.map(c => `<label class="cols-item" style="${c.locked ? "opacity:0.5" : ""}">
-                <input type="checkbox" ${c.enabled ? "checked" : ""} ${c.locked ? "disabled" : ""} data-col-id="${escapeHTML(c.id)}">
-                ${escapeHTML(c.label)} <span style="font-size:10px;color:var(--fg-muted)">${c.kind}</span>
-              </label>`).join("");
-            $$(".cols-item input", colsDrop).forEach(cb => {
-              cb.addEventListener("change", () => {
-                const id = cb.dataset.colId;
-                const col = cols.find(c => c.id === id);
-                if (col && !col.locked) col.enabled = cb.checked;
-                ColumnPicker.save(expID, cols);
-                renderTable();
-              });
-            });
-          };
-          // Track the outside-click listener so we can detach it on
-          // navigation/re-render. Without this each renderExperiment call
-          // accumulates a new listener.
-          let outsideListener = null;
-          const detachOutside = () => {
-            if (outsideListener) {
-              document.removeEventListener("click", outsideListener);
-              outsideListener = null;
-            }
-          };
-          colsBtn.addEventListener("click", (ev) => {
-            ev.stopPropagation();
-            if (colsDrop.style.display === "none") {
-              renderDropdown();
-              colsDrop.style.display = "block";
-              outsideListener = (e) => {
-                if (!colsDrop.contains(e.target) && e.target !== colsBtn) {
-                  colsDrop.style.display = "none";
-                  detachOutside();
-                }
-              };
-              document.addEventListener("click", outsideListener);
-            } else {
-              colsDrop.style.display = "none";
-              detachOutside();
-            }
-          });
-          // Detach when leaving this view via hashchange.
-          window.addEventListener("hashchange", detachOutside, { once: true });
-        }
-
-        // Checkbox wiring — delegated on the tbody, which survives
-        // renderTable() (column toggle / starred-first replace its rows, and
-        // per-checkbox listeners were lost after a column toggle).
-        const bulkTbody = $("#exp-tbody");
-        if (bulkTbody) {
-          bulkTbody.addEventListener("change", (ev) => {
-            const cb = ev.target.closest(".bulk-cb");
-            if (!cb) return;
-            if (cb.checked) BulkSelect._checked.add(cb.dataset.runId);
-            else BulkSelect._checked.delete(cb.dataset.runId);
-            this._updateBulkBar(expID, runs);
-          });
-        }
-        const allCb = $("#bulk-all");
-        if (allCb) {
-          allCb.addEventListener("change", () => {
-            const toCheck = allCb.checked;
-            $$(".bulk-cb", main).forEach(cb => {
-              cb.checked = toCheck;
-              const id = cb.dataset.runId;
-              if (toCheck) BulkSelect._checked.add(id);
-              else BulkSelect._checked.delete(id);
-            });
-            this._updateBulkBar(expID, runs);
-          });
-        }
-
-        // Restore checked state (survives re-render)
-        $$(".bulk-cb", main).forEach(cb => {
-          if (BulkSelect.has(cb.dataset.runId)) cb.checked = true;
-        });
-        this._updateBulkBar(expID, runs);
-
-        // Clone experiment button
-        $("#exp-clone-btn").addEventListener("click", async () => {
-          const btn = $("#exp-clone-btn");
-          btn.disabled = true;
-          btn.textContent = "Cloning…";
-          try {
-            const res = await fetchJSON(`/api/v1/experiments/${expID}/clone`, { method: "POST", body: "{}" });
-            const newID = res.experiment_id || (res.experiment && res.experiment.experiment_id);
-            if (newID) {
-              location.hash = `#/experiments/${newID}`;
-            } else {
-              btn.textContent = "Cloned!";
-              setTimeout(() => { btn.disabled = false; btn.textContent = "Clone"; }, 2000);
-            }
-          } catch (err) {
-            alert(`Clone failed: ${err}`);
-            btn.disabled = false;
-            btn.textContent = "Clone";
-          }
-        });
-
+        e = (await fetchJSON(`/api/2.0/mlflow/experiments/get?experiment_id=${expID}`)).experiment;
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed to load: ${errText(err)}</div>`;
+        return;
       }
+      if (!alive()) return;
+      this.title(e.name);
+
+      main.innerHTML = `
+        <div class="crumbs"><a href="#/experiments">Experiments</a> / ${escapeHTML(e.name)}</div>
+        <div class="page-head">
+          <h1>${escapeHTML(e.name)}</h1>
+          <button id="share-exp-btn" class="btn-ghost" title="Copy a link to this view">Copy link</button>
+          <button id="exp-clone-btn" title="Create a new experiment with the same tags">Clone</button>
+        </div>
+        <details class="exp-details">
+          <summary>ID ${e.experiment_id} · created ${formatTime(e.creation_time)}</summary>
+          <table class="kv-table">
+            <tr><td>Artifact location</td><td>${escapeHTML(e.artifact_location)}</td></tr>
+            <tr><td>Last update</td><td>${formatTime(e.last_update_time)}</td></tr>
+            ${(e.tags || []).map(t => `<tr><td>${escapeHTML(t.key)}</td><td>${escapeHTML(t.value)}</td></tr>`).join("")}
+          </table>
+        </details>
+
+        <form id="runs-filter-form" class="runs-filter" role="search">
+          <input type="search" id="runs-filter" autocomplete="off" spellcheck="false" aria-label="Filter runs"
+            placeholder="Run name, or a filter: metrics.loss < 0.1 and params.optimizer = 'adam'" value="${escapeHTML(state.filter)}" />
+          <button type="submit" class="btn-primary">Filter</button>
+          <details class="menu" id="filter-help">
+            <summary class="btn">Examples</summary>
+            <div class="menu-pop" id="filter-examples"></div>
+          </details>
+        </form>
+        <div id="runs-error" class="inline-error" role="alert" hidden></div>
+
+        <div class="runs-bar">
+          <span id="runs-count" class="u-muted-sm" aria-live="polite"></span>
+          <span class="spacer"></span>
+          <div class="proj-toggle" role="group" aria-label="Which runs">
+            <button data-which="active">Active</button>
+            <button data-which="deleted">Deleted</button>
+          </div>
+          <div class="proj-toggle" role="group" aria-label="View mode">
+            <button data-view="list">List</button>
+            <button data-view="timeline">Timeline</button>
+          </div>
+          <label class="check" id="starred-first-label">
+            <input type="checkbox" id="starred-first-cb" ${state.starredFirst ? "checked" : ""}/> Starred first
+          </label>
+          <details class="menu" id="cols-menu">
+            <summary class="btn">Columns</summary>
+            <div class="menu-pop menu-right" id="cols-dropdown"></div>
+          </details>
+          <button id="runs-csv" title="Download every run that matches the filter">Export CSV</button>
+          <button id="runs-refresh" title="Load the latest state">Refresh</button>
+        </div>
+
+        <div id="runs-list-view" class="card table-scroll">
+          <table>
+            <thead><tr id="runs-head"></tr></thead>
+            <tbody id="exp-tbody"></tbody>
+          </table>
+        </div>
+        <div id="runs-timeline-view" hidden></div>
+        <div class="load-more"><button id="runs-more" hidden>Load more</button></div>`;
+
+      const el = id => $("#" + id, main);
+      const tbody = el("exp-tbody");
+
+      // ── Columns ────────────────────────────────────────────────────────────
+      const valueMaps = new Map(); // run_id → {params, metrics}
+      const values = r => {
+        let m = valueMaps.get(r.info.run_id);
+        if (!m) {
+          m = {
+            params: new Map((r.data.params || []).map(p => [p.key, p.value])),
+            metrics: new Map((r.data.metrics || []).map(x => [x.key, x.value])),
+          };
+          valueMaps.set(r.info.run_id, m);
+        }
+        return m;
+      };
+      let auto = null; // params/metrics shown before the user picks columns
+      const knownKeys = { params: new Set(), metrics: new Set() };
+      let cols = [];
+      const rebuildCols = () => {
+        state.runs.forEach(r => {
+          values(r).params.forEach((_, k) => knownKeys.params.add(k));
+          values(r).metrics.forEach((_, k) => knownKeys.metrics.add(k));
+        });
+        const params = [...knownKeys.params].sort(), metrics = [...knownKeys.metrics].sort();
+        if (!auto && state.runs.length) {
+          const varies = k => new Set(state.runs.map(r => values(r).params.get(k))).size > 1;
+          auto = [
+            ...metrics.slice(0, 4).map(k => "metric." + k),
+            ...params.filter(varies).slice(0, 4).map(k => "param." + k),
+          ];
+        }
+        cols = ColumnPicker.load(expID, [
+          ...metrics.map(k => ({ id: "metric." + k, label: k, kind: "metric", order: "metrics." + quoteKey(k) })),
+          ...params.map(k => ({ id: "param." + k, label: k, kind: "param", order: "params." + quoteKey(k) })),
+        ], auto || []);
+      };
+
+      const isStarred = r => (r.data.tags || []).some(t => t.key === STARRED_TAG && t.value === "true");
+      const runLabel = r => r.info.run_name || r.info.run_id.slice(0, 8);
+      const cell = (c, r) => {
+        const info = r.info;
+        switch (c.id) {
+          case "name": return `<td class="run-name">${isStarred(r) ? '<span class="star-icon" title="Starred">&#9733;</span> ' : ""}<a href="#/experiments/${expID}/runs/${info.run_id}">${escapeHTML(runLabel(r))}</a></td>`;
+          case "id": return `<td class="mono">${info.run_id.slice(0, 8)}</td>`;
+          case "status": return `<td><span class="status-pill status-${escapeHTML(info.status)}">${escapeHTML(info.status)}</span></td>`;
+          case "started": return `<td class="nowrap">${formatTime(info.start_time)}</td>`;
+          case "end_time": return `<td class="nowrap">${formatTime(info.end_time)}</td>`;
+          case "duration": return `<td class="nowrap">${info.end_time ? formatDuration(info.end_time - info.start_time) : "—"}</td>`;
+        }
+        if (c.kind === "metric") {
+          const v = values(r).metrics.get(c.label);
+          return `<td class="numeric" title="${v === undefined ? "" : escapeHTML(String(v))}">${v === undefined ? "—" : formatNum(v)}</td>`;
+        }
+        const v = values(r).params.get(c.label);
+        return `<td class="mono param-cell" title="${escapeHTML(v ?? "")}">${escapeHTML(v ?? "—")}</td>`;
+      };
+
+      const orderNow = () => {
+        const m = state.order.match(/^(.*) (ASC|DESC)$/);
+        return m ? { key: m[1], desc: m[2] === "DESC" } : { key: "attributes.start_time", desc: true };
+      };
+
+      const renderTable = () => {
+        const on = cols.filter(c => c.enabled);
+        const cur = orderNow();
+        el("runs-head").innerHTML =
+          `<th class="bulk-col"><input type="checkbox" id="bulk-all" aria-label="Select all loaded runs" /></th>` +
+          on.map(c => {
+            const num = c.kind === "metric" ? " numeric" : "";
+            const kind = c.kind ? `<span class="th-kind">${c.kind}</span>` : "";
+            if (!c.order) return `<th class="${num}">${kind}${escapeHTML(c.label)}</th>`;
+            const mine = cur.key === c.order;
+            const arrow = mine ? (cur.desc ? " ↓" : " ↑") : "";
+            return `<th class="${num}" aria-sort="${mine ? (cur.desc ? "descending" : "ascending") : "none"}">${kind}<button class="th-sort${mine ? " active" : ""}" data-order="${escapeHTML(c.order)}">${escapeHTML(c.label)}<i>${arrow}</i></button></th>`;
+          }).join("");
+        const empty = state.filter ? "No runs match this filter."
+          : state.deleted ? "No deleted runs."
+          : `No runs yet. Log one from Python:<pre>import mlflow
+mlflow.set_tracking_uri("${escapeHTML(location.origin)}")
+mlflow.set_experiment("${escapeHTML(e.name)}")
+with mlflow.start_run():
+    mlflow.log_metric("loss", 0.42)</pre>`;
+        tbody.innerHTML = state.runs.map((r, i) => {
+          const id = r.info.run_id;
+          return `<tr data-row-index="${i}" data-run-id="${id}">
+            <td class="bulk-col"><input type="checkbox" class="bulk-cb" data-run-id="${id}" aria-label="Select ${escapeHTML(runLabel(r))}" ${BulkSelect.has(id) ? "checked" : ""} /></td>
+            ${on.map(c => cell(c, r)).join("")}
+          </tr>`;
+        }).join("") || `<tr><td colspan="${on.length + 1}" class="empty">${empty}</td></tr>`;
+      };
+
+      const renderColsMenu = () => {
+        const box = el("cols-dropdown");
+        const group = (title, list) => !list.length ? "" : `<div class="cols-group">${title}</div>` + list.map(c => `
+          <label class="cols-item"><input type="checkbox" ${c.enabled ? "checked" : ""} ${c.locked ? "disabled" : ""} data-col-id="${escapeHTML(c.id)}"> ${escapeHTML(c.label)}</label>`).join("");
+        box.innerHTML = `<input type="search" placeholder="Find a column…" aria-label="Find a column" />` +
+          group("Run", cols.filter(c => !c.kind)) +
+          group("Metrics", cols.filter(c => c.kind === "metric")) +
+          group("Params", cols.filter(c => c.kind === "param"));
+        $("input[type=search]", box).addEventListener("input", ev => {
+          const q = ev.target.value.toLowerCase();
+          $$(".cols-item", box).forEach(l => { l.hidden = !!q && !l.textContent.toLowerCase().includes(q); });
+        });
+      };
+
+      const renderTimeline = () => {
+        const wrap = el("runs-timeline-view");
+        const now = Date.now();
+        const runs = state.runs.filter(r => r.info.start_time > 0);
+        if (!runs.length) {
+          wrap.innerHTML = `<div class="empty card">Nothing to place on a timeline.</div>`;
+          return;
+        }
+        // A finished run without end_time has no length; only a running one
+        // extends to the present.
+        const end = r => r.info.end_time || (r.info.status === "RUNNING" ? now : r.info.start_time);
+        const minT = Math.min(...runs.map(r => r.info.start_time));
+        const maxT = Math.max(...runs.map(end));
+        const span = Math.max(1, maxT - minT);
+        wrap.innerHTML = `
+          <div class="timeline-wrap">
+            <div class="timeline-axis"><div></div>
+              <div class="timeline-axis-ticks">
+                <span>${formatTime(minT)}</span><span>${formatTime((minT + maxT) / 2)}</span><span>${formatTime(maxT)}</span>
+              </div>
+            </div>
+            ${runs.map(r => {
+              const left = Math.min(99.6, ((r.info.start_time - minT) / span) * 100);
+              const width = Math.max(0.4, Math.min(100 - left, ((end(r) - r.info.start_time) / span) * 100));
+              const tip = `${runLabel(r)} · ${r.info.status} · ${formatDuration(end(r) - r.info.start_time)}`;
+              return `
+              <div class="timeline-row" title="${escapeHTML(tip)}">
+                <div class="timeline-name"><a href="#/experiments/${expID}/runs/${r.info.run_id}">${escapeHTML(runLabel(r))}</a></div>
+                <div class="timeline-track"><div class="timeline-bar status-${escapeHTML(r.info.status)}" style="left:${left}%;width:${width}%"></div></div>
+              </div>`;
+            }).join("")}
+          </div>`;
+      };
+
+      const renderExamples = () => {
+        const m = [...knownKeys.metrics][0], p = [...knownKeys.params][0];
+        const sampleRun = p && state.runs.find(r => values(r).params.has(p));
+        const examples = [
+          ["Text in the run name", "baseline"],
+          ["By metric", m ? `metrics.${quoteKey(m)} > 0.5` : "metrics.accuracy > 0.5"],
+          ["By param", p ? `params.${quoteKey(p)} = '${(sampleRun ? values(sampleRun).params.get(p) : "").replace(/'/g, "''")}'` : "params.optimizer = 'adam'"],
+          ["By status", "attributes.status = 'FAILED'"],
+          ["By tag, combined", "tags.team ILIKE '%search%' and attributes.status != 'KILLED'"],
+        ];
+        el("filter-examples").innerHTML = examples.map(([label, f]) =>
+          `<button type="button" class="menu-item" data-filter="${escapeHTML(f)}"><span>${label}</span><code>${escapeHTML(f)}</code></button>`).join("") +
+          `<p class="u-muted-xs">Fields: <code>metrics.</code> <code>params.</code> <code>tags.</code> <code>attributes.</code> · operators: = != &lt; &gt; LIKE ILIKE IN BETWEEN · join with <code>and</code></p>`;
+      };
+
+      const renderAll = () => {
+        rebuildCols();
+        renderTable();
+        renderExamples();
+        const n = state.runs.length;
+        el("runs-count").textContent = `${n}${state.next ? "+" : ""} ${state.deleted ? "deleted " : ""}run${n === 1 && !state.next ? "" : "s"}${state.filter ? " match" : ""}`;
+        el("runs-more").hidden = !state.next;
+        const list = state.view === "list";
+        el("runs-list-view").hidden = !list;
+        el("runs-timeline-view").hidden = list;
+        el("cols-menu").hidden = !list;
+        $$("[data-view]", main).forEach(b => { b.classList.toggle("active", b.dataset.view === state.view); b.setAttribute("aria-pressed", b.dataset.view === state.view); });
+        $$("[data-which]", main).forEach(b => { const on = (b.dataset.which === "deleted") === state.deleted; b.classList.toggle("active", on); b.setAttribute("aria-pressed", on); });
+        el("starred-first-label").hidden = state.deleted;
+        if (!list) renderTimeline();
+        this._updateBulkBar(expID, state.deleted);
+      };
+
+      const saveURL = () => {
+        const p = new URLSearchParams();
+        if (state.filter) p.set("filter", state.filter);
+        if (state.order) p.set("order", state.order);
+        if (state.deleted) p.set("view", "deleted");
+        const q = p.toString();
+        history.replaceState(null, "", `#/experiments/${expID}${q ? "?" + q : ""}`);
+      };
+
+      // ── Loading. `seq` drops answers that a newer request has overtaken.
+      let seq = 0;
+      const load = async (more, quiet) => {
+        const mine = ++seq;
+        const card = el("runs-list-view");
+        if (!quiet) card.classList.add("busy");
+        try {
+          const res = await search(more ? state.next : "");
+          if (!alive() || mine !== seq) return;
+          const runs = res.runs || [];
+          state.runs = more ? state.runs.concat(runs) : runs;
+          state.pages = more ? state.pages + 1 : 1;
+          state.next = res.next_page_token || "";
+          valueMaps.clear();
+          el("runs-error").hidden = true;
+          renderAll();
+        } catch (err) {
+          if (!alive() || mine !== seq || quiet) return;
+          el("runs-error").textContent = err.message;
+          el("runs-error").hidden = false;
+        } finally {
+          if (mine === seq) card.classList.remove("busy");
+        }
+      };
+      const reload = () => { saveURL(); return load(false); };
+
+      // ── Events ─────────────────────────────────────────────────────────────
+      el("runs-filter-form").addEventListener("submit", ev => {
+        ev.preventDefault();
+        state.filter = el("runs-filter").value.trim();
+        reload();
+      });
+      // The native ✕ of a search field clears it without a submit.
+      el("runs-filter").addEventListener("input", ev => {
+        if (ev.target.value === "" && state.filter) { state.filter = ""; reload(); }
+      });
+      el("filter-examples").addEventListener("click", ev => {
+        const b = ev.target.closest("[data-filter]");
+        if (!b) return;
+        el("filter-help").open = false;
+        el("runs-filter").value = b.dataset.filter;
+        el("runs-filter").focus();
+      });
+      el("runs-more").addEventListener("click", () => load(true));
+      el("runs-refresh").addEventListener("click", () => load(false));
+      $$("[data-view]", main).forEach(b => b.addEventListener("click", () => {
+        state.view = b.dataset.view;
+        localStorage.setItem(viewModeKey, state.view);
+        renderAll();
+      }));
+      $$("[data-which]", main).forEach(b => b.addEventListener("click", () => {
+        state.deleted = b.dataset.which === "deleted";
+        BulkSelect.clear();
+        reload();
+      }));
+      el("starred-first-cb").addEventListener("change", ev => {
+        state.starredFirst = ev.target.checked;
+        localStorage.setItem(starredFirstKey, String(state.starredFirst));
+        load(false);
+      });
+      el("runs-head").addEventListener("click", ev => {
+        const b = ev.target.closest("[data-order]");
+        if (!b) return;
+        const cur = orderNow();
+        const key = b.dataset.order;
+        // First click: largest/newest first; second click flips.
+        state.order = `${key} ${cur.key === key && cur.desc ? "ASC" : "DESC"}`;
+        reload().then(() => {
+          const again = $$("[data-order]", main).find(x => x.dataset.order === key);
+          if (again) again.focus();
+        });
+      });
+      el("runs-head").addEventListener("change", ev => {
+        if (ev.target.id !== "bulk-all") return;
+        $$(".bulk-cb", tbody).forEach(cb => {
+          cb.checked = ev.target.checked;
+          if (cb.checked) BulkSelect._checked.add(cb.dataset.runId);
+          else BulkSelect._checked.delete(cb.dataset.runId);
+        });
+        this._updateBulkBar(expID, state.deleted);
+      });
+      tbody.addEventListener("change", ev => {
+        const cb = ev.target.closest(".bulk-cb");
+        if (!cb) return;
+        BulkSelect.toggle(cb.dataset.runId);
+        this._updateBulkBar(expID, state.deleted);
+      });
+      tbody.addEventListener("click", ev => {
+        if (ev.target.closest("button, a, input, .bulk-col") || String(getSelection())) return;
+        const row = ev.target.closest("tr[data-run-id]");
+        if (row) location.hash = `#/experiments/${expID}/runs/${row.dataset.runId}`;
+      });
+      el("cols-menu").addEventListener("toggle", ev => { if (ev.target.open) renderColsMenu(); });
+      el("cols-dropdown").addEventListener("change", ev => {
+        const c = cols.find(x => x.id === ev.target.dataset.colId);
+        if (!c) return;
+        c.enabled = ev.target.checked;
+        ColumnPicker.save(expID, cols);
+        renderTable();
+      });
+      el("share-exp-btn").addEventListener("click", () => copyText(location.href, "Link copied"));
+
+      el("runs-csv").addEventListener("click", async ev => {
+        const btn = ev.target;
+        btn.disabled = true;
+        try {
+          const { items, truncated } = await fetchAllPages(async token => {
+            const d = await postJSON("/api/2.0/mlflow/runs/search", { ...query(token), max_results: 1000 });
+            btn.textContent = "Exporting…";
+            return { items: d.runs || [], next: d.next_page_token };
+          }, 50000);
+          download(`${e.name.replace(/[^\w.-]+/g, "_") || "runs"}.csv`, "text/csv", runsToCSV(items));
+          showToast(truncated ? `Exported the first ${items.length} runs` : `Exported ${items.length} run${items.length === 1 ? "" : "s"}`);
+        } catch (err) {
+          showError("Export failed", err);
+        }
+        btn.disabled = false;
+        btn.textContent = "Export CSV";
+      });
+
+      el("exp-clone-btn").addEventListener("click", async ev => {
+        const btn = ev.target;
+        btn.disabled = true;
+        try {
+          const res = await postJSON(`/api/v1/experiments/${expID}/clone`);
+          const id = res.experiment_id || (res.experiment && res.experiment.experiment_id);
+          showToast("Experiment cloned");
+          if (id && alive()) location.hash = `#/experiments/${id}`;
+        } catch (err) {
+          showError("Clone failed", err);
+        }
+        btn.disabled = false;
+      });
+
+      // Runs in progress: keep the first page current while nobody is working
+      // with it (no selection, no open menu, tab visible).
+      const timer = setInterval(() => {
+        if (document.hidden || state.pages !== 1 || BulkSelect.size() || $("details.menu[open]", main)) return;
+        if (state.runs.some(r => r.info.status === "RUNNING")) load(false, true);
+      }, 10000);
+      this.onLeave(() => clearInterval(timer));
+
+      await load(false);
     },
 
-    _updateBulkBar(expID, runs) {
+    _updateBulkBar(expID, deleted) {
       let bar = $("#bulk-action-bar");
-      if (BulkSelect.size() < 1) {
+      const n = BulkSelect.size();
+      if (!n) {
         if (bar) bar.remove();
         return;
       }
@@ -1597,591 +1777,530 @@ mlflow.log_metric("loss", 0.42)</pre>
         bar = document.createElement("div");
         bar.id = "bulk-action-bar";
         bar.className = "bulk-action-bar";
+        bar.setAttribute("role", "region");
+        bar.setAttribute("aria-label", "Selected runs");
         document.body.appendChild(bar);
       }
-      const n = BulkSelect.size();
       bar.innerHTML = `
-        <span class="bulk-count">${n} run${n === 1 ? "" : "s"} selected</span>
-        <button id="bulk-compare">Compare</button>
-        <button id="bulk-delete" class="btn-danger">Delete</button>
+        <span class="bulk-count">${n} selected</span>
+        ${deleted ? `<button id="bulk-restore" class="btn-primary">Restore</button>` : `
+        <button id="bulk-compare" class="btn-primary" ${n < 2 ? 'disabled title="Select at least two runs"' : ""}>Compare</button>
+        <button id="bulk-tags">Tags…</button>
+        <button id="bulk-delete" class="btn-danger">Delete</button>`}
         <button id="bulk-export">Export JSON</button>
-        <button id="bulk-tags">Tags</button>
-        <button id="bulk-clear" class="btn-ghost">✕ Clear</button>`;
+        <button id="bulk-clear" class="btn-ghost">Clear</button>`;
 
-      $("#bulk-compare").onclick = () => {
-        const ids = BulkSelect.list().join(",");
-        location.hash = `#/experiments/${expID}/compare?runs=${ids}`;
+      const on = (id, fn) => { const b = $("#" + id, bar); if (b) b.addEventListener("click", fn); };
+      const change = async (verb, done) => {
+        const ids = BulkSelect.list();
+        const failed = await runAll(ids, id => postJSON(`/api/2.0/mlflow/runs/${verb}`, { run_id: id }));
+        BulkSelect.clear();
+        if (failed.length) showError(`${failed.length} of ${ids.length} failed`, failed[0]);
+        else showToast(`${ids.length} run${ids.length === 1 ? "" : "s"} ${done}`);
+        this.route();
       };
 
-      $("#bulk-delete").onclick = async () => {
-        if (!await Modal.confirm({
-          title: "Delete runs",
-          message: `Delete ${n} run(s)? This cannot be undone.`,
+      on("bulk-compare", () => { location.hash = `#/experiments/${expID}/compare?runs=${BulkSelect.list().join(",")}`; });
+      on("bulk-restore", () => change("restore", "restored"));
+      on("bulk-delete", async () => {
+        if (await Modal.confirm({
+          title: `Delete ${n} run${n === 1 ? "" : "s"}?`,
+          message: "They move to the Deleted view, where you can restore them.",
           danger: true, primaryLabel: "Delete",
-        })) return;
+        })) change("delete", "deleted");
+      });
+      on("bulk-export", async () => {
         const ids = BulkSelect.list();
-        await Promise.all(ids.map(id =>
-          fetchJSON("/api/2.0/mlflow/runs/delete", { method: "POST", body: JSON.stringify({ run_id: id }) })
-            .catch(() => {})
-        ));
+        const out = [];
+        const failed = await runAll(ids, async id => { out.push((await fetchJSON(`/api/2.0/mlflow/runs/get?run_id=${id}`)).run); });
+        if (failed.length) { showError(`${failed.length} of ${ids.length} runs could not be read`, failed[0]); return; }
+        download(`runs-export-${Date.now()}.json`, "application/json", JSON.stringify(out, null, 2));
+      });
+      on("bulk-tags", () => this._openBulkTagModal());
+      on("bulk-clear", () => {
         BulkSelect.clear();
-        this.renderExperiment(expID);
-      };
-
-      $("#bulk-export").onclick = async () => {
-        const ids = BulkSelect.list();
-        const results = await Promise.all(ids.map(id =>
-          fetchJSON(`/api/2.0/mlflow/runs/get?run_id=${id}`).catch(err => ({ error: String(err), run_id: id }))
-        ));
-        const blob = new Blob([JSON.stringify(results, null, 2)], { type: "application/json" });
-        const a = document.createElement("a");
-        a.href = URL.createObjectURL(blob);
-        a.download = `runs-export-${Date.now()}.json`;
-        a.click();
-        URL.revokeObjectURL(a.href);
-      };
-
-      $("#bulk-tags").onclick = () => {
-        this._openBulkTagModal(expID, runs);
-      };
-
-      $("#bulk-clear").onclick = () => {
-        BulkSelect.clear();
-        $$(".bulk-cb", $("#app")).forEach(cb => { cb.checked = false; });
-        const allCb = $("#bulk-all");
-        if (allCb) allCb.checked = false;
-        this._updateBulkBar(expID, runs);
-      };
+        $$(".bulk-cb, #bulk-all", $("#app")).forEach(cb => { cb.checked = false; });
+        this._updateBulkBar(expID, deleted);
+      });
     },
 
-    _openBulkTagModal(expID, runs) {
-      // Remove any existing modal
-      const old = $("#bulk-tag-modal-overlay");
-      if (old) old.remove();
-
-      const overlay = document.createElement("div");
-      overlay.id = "bulk-tag-modal-overlay";
-      overlay.className = "shortcut-overlay";
-      overlay.innerHTML = `
-        <div class="shortcut-modal" style="min-width:360px">
-          <div class="shortcut-modal-header">
-            <strong>Bulk Tag Editor</strong>
-            <button class="modal-close" id="bulk-tag-close">✕</button>
+    _openBulkTagModal() {
+      const ids = BulkSelect.list();
+      const wrap = document.createElement("div");
+      wrap.className = "modal-backdrop";
+      wrap.innerHTML = `
+        <form class="card modal" style="max-width:440px">
+          <h2 class="u-mt-0">Edit tags on ${ids.length} run${ids.length === 1 ? "" : "s"}</h2>
+          <table class="form-table">
+            <tr><th><label for="bulk-tag-action">Action</label></th>
+              <td><select id="bulk-tag-action" class="u-w-full">
+                <option value="add">Set a tag</option>
+                <option value="remove">Remove a tag</option>
+              </select></td></tr>
+            <tr><th><label for="bulk-tag-key">Key</label></th>
+              <td><input id="bulk-tag-key" type="text" class="u-w-full" autocomplete="off" /></td></tr>
+            <tr id="bulk-tag-val-row"><th><label for="bulk-tag-val">Value</label></th>
+              <td><input id="bulk-tag-val" type="text" class="u-w-full" autocomplete="off" /></td></tr>
+          </table>
+          <div id="bulk-tag-msg" class="form-msg" role="alert"></div>
+          <div class="u-row-end">
+            <button type="button" id="bulk-tag-cancel">Cancel</button>
+            <button type="submit" id="bulk-tag-apply" class="btn-primary">Apply</button>
           </div>
-          <div style="margin-bottom:12px">
-            <label style="font-size:12px;color:var(--fg-muted)">Action</label><br/>
-            <select id="bulk-tag-action" style="width:100%;margin-top:4px;padding:6px;border:1px solid var(--border);border-radius:6px;background:var(--bg-card);color:var(--fg);font:inherit">
-              <option value="add">Add / update tag</option>
-              <option value="remove">Remove tag</option>
-              <option value="project">Replace project (lmf.project)</option>
-            </select>
-          </div>
-          <div id="bulk-tag-key-row" style="margin-bottom:12px">
-            <label style="font-size:12px;color:var(--fg-muted)">Key</label><br/>
-            <input id="bulk-tag-key" type="text" placeholder="tag key…" style="width:100%;margin-top:4px" />
-          </div>
-          <div id="bulk-tag-val-row" style="margin-bottom:16px">
-            <label style="font-size:12px;color:var(--fg-muted)">Value</label><br/>
-            <input id="bulk-tag-val" type="text" placeholder="tag value…" style="width:100%;margin-top:4px" />
-          </div>
-          <div id="bulk-tag-progress" style="font-size:12px;color:var(--fg-muted);min-height:18px;margin-bottom:8px"></div>
-          <div style="display:flex;gap:8px;justify-content:flex-end">
-            <button id="bulk-tag-cancel">Cancel</button>
-            <button id="bulk-tag-apply" style="background:var(--accent);color:#fff;border-color:var(--accent)">Apply to ${BulkSelect.size()} runs</button>
-          </div>
-        </div>`;
-      document.body.appendChild(overlay);
-      overlay.classList.add("open");
-
-      const actionSel = $("#bulk-tag-action");
-      const keyRow = $("#bulk-tag-key-row");
-      const valRow = $("#bulk-tag-val-row");
-      const keyInp = $("#bulk-tag-key");
-      const valInp = $("#bulk-tag-val");
-      const progress = $("#bulk-tag-progress");
-
-      const updateVisibility = () => {
-        const action = actionSel.value;
-        keyRow.style.display = action === "project" ? "none" : "";
-        valRow.style.display = action === "remove" ? "none" : "";
-      };
-      actionSel.addEventListener("change", updateVisibility);
-      updateVisibility();
-
-      const close = () => overlay.remove();
-      $("#bulk-tag-close").onclick = close;
-      $("#bulk-tag-cancel").onclick = close;
-      overlay.addEventListener("click", ev => { if (ev.target === overlay) close(); });
-
-      $("#bulk-tag-apply").onclick = async () => {
-        const action = actionSel.value;
-        const key = action === "project" ? "lmf.project" : keyInp.value.trim();
-        const value = valInp.value.trim();
-
-        if (action !== "project" && action !== "remove" && key === "") {
-          keyInp.style.borderColor = "var(--error)";
-          setTimeout(() => { keyInp.style.borderColor = ""; }, 1500);
+        </form>`;
+      document.body.appendChild(wrap);
+      const q = id => $("#" + id, wrap);
+      const msg = q("bulk-tag-msg");
+      q("bulk-tag-action").addEventListener("change", ev => { q("bulk-tag-val-row").hidden = ev.target.value === "remove"; });
+      q("bulk-tag-cancel").addEventListener("click", () => wrap.remove());
+      $("form", wrap).addEventListener("submit", async ev => {
+        ev.preventDefault();
+        const key = q("bulk-tag-key").value.trim();
+        if (!key) { msg.textContent = "Enter a tag key."; return; }
+        const remove = q("bulk-tag-action").value === "remove";
+        q("bulk-tag-apply").disabled = true;
+        const failed = await runAll(ids, id => remove
+          // Runs that never had the tag are already in the wanted state.
+          ? postJSON("/api/2.0/mlflow/runs/delete-tag", { run_id: id, key }).catch(err => { if (err.status !== 404) throw err; })
+          : postJSON("/api/2.0/mlflow/runs/set-tag", { run_id: id, key, value: q("bulk-tag-val").value }),
+          done => { msg.textContent = `${done} of ${ids.length}…`; });
+        if (failed.length) {
+          msg.textContent = `${failed.length} of ${ids.length} failed: ${failed[0].message}`;
+          q("bulk-tag-apply").disabled = false;
           return;
         }
-
-        const ids = BulkSelect.list();
-        let done = 0;
-        progress.textContent = `Applying to 0 of ${ids.length} runs…`;
-
-        for (const id of ids) {
-          try {
-            if (action === "remove") {
-              await fetchJSON("/api/2.0/mlflow/runs/delete-tag", {
-                method: "POST",
-                body: JSON.stringify({ run_id: id, key }),
-              });
-            } else {
-              await fetchJSON("/api/2.0/mlflow/runs/set-tag", {
-                method: "POST",
-                body: JSON.stringify({ run_id: id, key, value }),
-              });
-            }
-          } catch { /* skip failed */ }
-          done++;
-          progress.textContent = `Applied to ${done} of ${ids.length} runs…`;
-        }
-
-        progress.textContent = `Done — applied to ${done} of ${ids.length} runs.`;
-        setTimeout(() => {
-          close();
-          BulkSelect.clear();
-          App.renderExperiment(expID);
-        }, 800);
-      };
+        wrap.remove();
+        BulkSelect.clear();
+        showToast(remove ? "Tag removed" : "Tag set");
+        this.route();
+      });
     },
 
     // ── Compare view ─────────────────────────────────────────────────────────
     async renderCompare(expID) {
       const main = $("#app");
-      const hashParams = new URLSearchParams(location.hash.split("?")[1] || "");
-      const allIds = (hashParams.get("runs") || "").split(",").filter(Boolean);
-      const MAX_COMPARE = 6;
-      const truncated = allIds.length > MAX_COMPARE;
+      const query = hashQuery();
+      const allIds = [...new Set((query.get("runs") || "").split(",").filter(Boolean))];
+      const MAX_COMPARE = 6; // as many series as the palette keeps apart
       const ids = allIds.slice(0, MAX_COMPARE);
-      // mode: "diff" shows only differing params; "full" shows side-by-side (default)
-      const autoMode = allIds.length === 2 ? "diff" : "full";
-      let mode = hashParams.get("mode") || autoMode;
+      const mode = query.get("mode");
+      let diffOnly = mode ? mode === "diff" : ids.length === 2;
 
       if (ids.length < 2) {
-        main.innerHTML = `<div class="empty">Select at least 2 runs to compare.</div>`;
+        main.innerHTML = `<div class="empty">Select at least 2 runs to compare.<br/><a href="#/experiments/${expID}">Back to the experiment</a></div>`;
         return;
       }
-
-      main.innerHTML = `<div class="loading">Loading runs…</div>`;
-
+      let exp, loaded;
       try {
-        // Fetch experiment name + all runs in parallel
-        const [expData, ...runDatas] = await Promise.all([
-          fetchJSON(`/api/2.0/mlflow/experiments/get?experiment_id=${expID}`).catch(() => ({ experiment: { name: "exp " + expID } })),
-          ...ids.map(id => fetchJSON(`/api/2.0/mlflow/runs/get?run_id=${id}`).catch(() => null)),
+        [exp, loaded] = await Promise.all([
+          fetchJSON(`/api/2.0/mlflow/experiments/get?experiment_id=${expID}`).then(d => d.experiment).catch(() => ({ name: "exp " + expID })),
+          Promise.all(ids.map(id => fetchJSON(`/api/2.0/mlflow/runs/get?run_id=${encodeURIComponent(id)}`).then(d => d.run).catch(() => null))),
         ]);
-        const expName = expData.experiment ? expData.experiment.name : "exp " + expID;
-        const valid = runDatas.filter(Boolean).map(d => d.run);
-        if (!valid.length) { main.innerHTML = `<div class="empty">Could not load run data.</div>`; return; }
-
-        const COLORS = ["#4a90e2","#e2914a","#50c878","#e2504a","#9b59b6","#1abc9c"];
-        const runName = r => (r.info.run_name || r.info.run_id.slice(0, 8));
-
-        // ── Section 1: Params ──
-        const allParamKeys = [...new Set(valid.flatMap(r => (r.data.params || []).map(p => p.key)))].sort();
-        const buildParamRows = (filterDiff) => allParamKeys.map(k => {
-          const vals = valid.map(r => {
-            const found = (r.data.params || []).find(p => p.key === k);
-            return found ? found.value : "—";
-          });
-          const differ = new Set(vals).size > 1;
-          if (filterDiff && !differ) return "";
-          const equal = !differ;
-          return `<tr class="${differ ? "diff-row" : ""}">
-            <td class="mono" style="${equal ? "color:var(--fg-muted)" : ""}">${escapeHTML(k)}</td>
-            ${vals.map(v => `<td class="mono" style="${equal ? "color:var(--fg-muted)" : ""}">${escapeHTML(v)}</td>`).join("")}
-          </tr>`;
-        }).filter(Boolean).join("");
-
-        const diffOnlyCount = allParamKeys.filter(k => {
-          const vals = valid.map(r => { const f = (r.data.params||[]).find(p=>p.key===k); return f?f.value:"—"; });
-          return new Set(vals).size > 1;
-        }).length;
-
-        const paramSection = () => `
-          <h2 style="display:flex;align-items:center;gap:12px">
-            Parameters
-            <span style="font-size:12px;font-weight:400;color:var(--fg-muted)">${diffOnlyCount} differing of ${allParamKeys.length}</span>
-            <label style="font-size:12px;font-weight:400;display:flex;align-items:center;gap:4px;margin-left:auto;cursor:pointer">
-              <input type="checkbox" id="cmp-diff-only" ${mode === "diff" ? "checked" : ""}> Show only differing
-            </label>
-          </h2>
-          <div class="card" style="padding:0;overflow-x:auto" id="cmp-params-card">
-            <table id="cmp-params-table">
-              <thead>
-                <tr>
-                  <th>Param</th>
-                  ${valid.map(r => `<th class="mono">${escapeHTML(runName(r).slice(0, 16))}</th>`).join("")}
-                </tr>
-              </thead>
-              <tbody id="cmp-params-tbody">
-                ${buildParamRows(mode === "diff") || `<tr><td colspan="${valid.length + 1}" class="empty">${mode === "diff" ? "All params identical." : "No params."}</td></tr>`}
-              </tbody>
-            </table>
-          </div>`;
-
-        // ── Diff mode text (2-run only) ──
-        const diffTextSection = () => {
-          if (valid.length !== 2) return "";
-          const r0 = valid[0], r1 = valid[1];
-          const diffKeys = allParamKeys.filter(k => {
-            const v0 = (r0.data.params||[]).find(p=>p.key===k)?.value ?? "—";
-            const v1 = (r1.data.params||[]).find(p=>p.key===k)?.value ?? "—";
-            return v0 !== v1;
-          });
-          const sameKeys = allParamKeys.filter(k => {
-            const v0 = (r0.data.params||[]).find(p=>p.key===k)?.value ?? "—";
-            const v1 = (r1.data.params||[]).find(p=>p.key===k)?.value ?? "—";
-            return v0 === v1;
-          });
-          if (!diffKeys.length) return `<div class="card" style="padding:12px;color:var(--fg-muted)">All params identical.</div>`;
-          const kw = Math.max(...diffKeys.map(k => k.length), 10) + 2;
-          const lines = diffKeys.map(k => {
-            const v0 = (r0.data.params||[]).find(p=>p.key===k)?.value ?? "—";
-            const v1 = (r1.data.params||[]).find(p=>p.key===k)?.value ?? "—";
-            return `<div class="diff-ctx" style="padding:2px 12px"><span style="color:var(--fg-muted);display:inline-block;width:${kw}ch">${escapeHTML(k)}:</span> <span style="color:var(--error)">${escapeHTML(v0)}</span> → <span style="color:var(--success)">${escapeHTML(v1)}</span></div>`;
-          }).join("");
-          const same = sameKeys.length ? `<div class="diff-ctx" style="padding:4px 12px;color:var(--fg-muted);font-size:12px">(unchanged: ${escapeHTML(sameKeys.slice(0,6).join(", "))}${sameKeys.length>6?" …":""})</div>` : "";
-          return `<div class="card diff-block" style="padding:0">${lines}${same}</div>`;
-        };
-
-        // ── Section 2: Metrics overlay ──
-        const allMetricKeys = [...new Set(valid.flatMap(r => (r.data.metrics || []).map(m => m.key)))].sort();
-        let chartsHtml = "";
-        const W = 660, H = 160, pad = 22;
-        for (const mk of allMetricKeys) {
-          const perRun = await Promise.all(valid.map(r =>
-            fetchJSON(`/api/2.0/mlflow/metrics/get-history?run_id=${r.info.run_id}&metric_key=${encodeURIComponent(mk)}&downsample=200`)
-              .then(d => d.metrics || []).catch(() => [])
-          ));
-          const allPts = perRun.flatMap(pts => pts);
-          if (!allPts.length) continue;
-          const presentCount = perRun.filter(pts => pts.length > 0).length;
-          const label = presentCount < valid.length ? `<span style="font-size:11px;color:var(--fg-muted)">${presentCount}/${valid.length} runs</span>` : "";
-          const tmin = Math.min(...allPts.map(p => p.timestamp));
-          const tmax = Math.max(...allPts.map(p => p.timestamp));
-          const vmin = Math.min(...allPts.map(p => p.value));
-          const vmax = Math.max(...allPts.map(p => p.value));
-          const tspan = Math.max(tmax - tmin, 1), vspan = Math.max(vmax - vmin, Math.abs(vmax) || 1);
-          const paths = perRun.map((pts, ci) => {
-            if (!pts.length) return "";
-            const d = pts.map((p, i) => {
-              const x = pad + ((p.timestamp - tmin) / tspan) * (W - 2 * pad);
-              const y = H - pad - ((p.value - vmin) / vspan) * (H - 2 * pad);
-              return (i === 0 ? "M" : "L") + x.toFixed(1) + "," + y.toFixed(1);
-            }).join("");
-            return `<path d="${d}" fill="none" stroke="${COLORS[ci % COLORS.length]}" stroke-width="1.8" />`;
-          }).join("");
-          const legend = valid.map((r, ci) => perRun[ci].length
-            ? `<span style="display:inline-flex;align-items:center;gap:4px;margin-right:10px;font-size:12px"><span style="width:14px;height:3px;background:${COLORS[ci%COLORS.length]};display:inline-block;border-radius:2px"></span>${escapeHTML(runName(r).slice(0,20))}</span>`
-            : "").join("");
-          chartsHtml += `
-            <div class="card" style="padding:8px 12px;margin-bottom:12px">
-              <div style="display:flex;align-items:center;gap:8px;margin-bottom:4px">
-                <strong>${escapeHTML(mk)}</strong>${label}
-              </div>
-              <div class="metric-chart">
-                <svg width="100%" height="100%" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${paths}</svg>
-              </div>
-              <div style="margin-top:4px">${legend}</div>
-            </div>`;
-        }
-
-        // ── Section 3: Tags ──
-        const allTagKeys = [...new Set(valid.flatMap(r => (r.data.tags || []).map(t => t.key)))].sort();
-        const tagSection = allTagKeys.length ? `
-          <h2>Tags</h2>
-          <div class="card" style="padding:0;overflow-x:auto">
-            <table>
-              <thead><tr><th>Tag</th>${valid.map(r => `<th class="mono">${escapeHTML(runName(r).slice(0,16))}</th>`).join("")}</tr></thead>
-              <tbody>
-                ${allTagKeys.map(k => {
-                  const vals = valid.map(r => { const f=(r.data.tags||[]).find(t=>t.key===k); return f?f.value:"—"; });
-                  const differ = new Set(vals).size > 1;
-                  return `<tr class="${differ?"diff-row":""}"><td class="mono">${escapeHTML(k)}</td>${vals.map(v=>`<td class="mono">${escapeHTML(v)}</td>`).join("")}</tr>`;
-                }).join("")}
-              </tbody>
-            </table>
-          </div>` : "";
-
-        // ── Section 4: Run summary ──
-        const summarySection = `
-          <h2>Run summary</h2>
-          <div class="card" style="padding:0;overflow-x:auto">
-            <table>
-              <thead><tr><th>Field</th>${valid.map(r=>`<th class="mono">${escapeHTML(runName(r).slice(0,16))}</th>`).join("")}</tr></thead>
-              <tbody>
-                <tr><td>Status</td>${valid.map(r=>`<td><span class="status-pill status-${r.info.status}">${r.info.status}</span></td>`).join("")}</tr>
-                <tr><td>Started</td>${valid.map(r=>`<td>${formatTime(r.info.start_time)}</td>`).join("")}</tr>
-                <tr><td>Ended</td>${valid.map(r=>`<td>${r.info.end_time?formatTime(r.info.end_time):"—"}</td>`).join("")}</tr>
-                <tr><td>Duration</td>${valid.map(r=>`<td>${r.info.end_time?formatDuration(r.info.end_time-r.info.start_time):"—"}</td>`).join("")}</tr>
-                <tr><td>Artifact URI</td>${valid.map(r=>`<td class="mono" style="font-size:11px">${escapeHTML(r.info.artifact_uri||"—")}</td>`).join("")}</tr>
-              </tbody>
-            </table>
-          </div>`;
-
-        const modeSwitcher = `
-          <div style="display:flex;gap:8px;margin-bottom:8px;align-items:center">
-            <span style="color:var(--fg-muted);font-size:13px">Mode:</span>
-            <button id="cmp-mode-full" class="${mode==="full"?"":"btn-ghost"}" style="padding:3px 10px;font-size:12px">Side-by-side</button>
-            <button id="cmp-mode-diff" class="${mode==="diff"?"":"btn-ghost"}" style="padding:3px 10px;font-size:12px">Diff</button>
-          </div>`;
-
-        main.innerHTML = `
-          <div class="crumbs"><a href="#/experiments">Experiments</a> / <a href="#/experiments/${expID}">${escapeHTML(expName)}</a> / Compare</div>
-          <div style="display:flex;align-items:center;gap:12px;margin-bottom:12px">
-            <h1 style="margin:0">Comparing ${valid.length} run${valid.length===1?"":"s"} from ${escapeHTML(expName)}</h1>
-            ${truncated ? `<span class="tag" style="background:rgba(176,123,28,0.12);border-color:var(--warning);color:var(--warning)">Showing first ${MAX_COMPARE} of ${allIds.length}</span>` : ""}
-          </div>
-          ${modeSwitcher}
-          ${mode === "diff" && valid.length === 2 ? diffTextSection() : ""}
-          ${paramSection()}
-          <h2>Metric history</h2>
-          ${chartsHtml || `<div class="empty card">No metrics to compare.</div>`}
-          ${tagSection}
-          ${summarySection}`;
-
-        // Wire mode toggle buttons
-        const setMode = (m) => {
-          const hash = location.hash.split("?")[0];
-          const p = new URLSearchParams(location.hash.split("?")[1] || "");
-          p.set("mode", m);
-          p.set("runs", ids.join(","));
-          location.hash = hash + "?" + p.toString();
-        };
-        const btnFull = $("#cmp-mode-full"), btnDiff = $("#cmp-mode-diff");
-        if (btnFull) btnFull.addEventListener("click", () => setMode("full"));
-        if (btnDiff) btnDiff.addEventListener("click", () => setMode("diff"));
-
-        // Wire "show only differing" checkbox
-        const diffCb = $("#cmp-diff-only");
-        if (diffCb) {
-          diffCb.addEventListener("change", () => {
-            const tbody = $("#cmp-params-tbody");
-            if (!tbody) return;
-            const filterOn = diffCb.checked;
-            const rows = buildParamRows(filterOn) || `<tr><td colspan="${valid.length + 1}" class="empty">${filterOn ? "All params identical." : "No params."}</td></tr>`;
-            tbody.innerHTML = rows;
-            // Sync mode param in URL without re-render
-            const hash = location.hash.split("?")[0];
-            const p = new URLSearchParams(location.hash.split("?")[1] || "");
-            p.set("mode", filterOn ? "diff" : "full");
-            p.set("runs", ids.join(","));
-            history.replaceState(null, "", location.pathname + location.search + hash + "?" + p.toString());
-          });
-        }
-
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed: ${errText(err)}</div>`;
+        return;
       }
+      if (!main.isConnected) return;
+      const runs = loaded.filter(Boolean);
+      if (!runs.length) { main.innerHTML = `<div class="empty">Could not load these runs.</div>`; return; }
+      this.title("Compare");
+
+      const name = r => r.info.run_name || r.info.run_id.slice(0, 8);
+      const href = r => `#/experiments/${r.info.experiment_id}/runs/${r.info.run_id}`;
+      const heads = runs.map((r, i) => `<th class="cmp-run"><i class="key-dot" style="background:var(--series-${i + 1})"></i><a href="${href(r)}" title="${escapeHTML(name(r))}">${escapeHTML(name(r))}</a></th>`).join("");
+
+      // rows: [label, [value per run]]; undefined = the run has no such key.
+      const table = (title, rows, opts) => {
+        if (!rows.length) return "";
+        const differs = vals => new Set(vals.map(v => (v === undefined ? "\u0000" : String(v)))).size > 1;
+        const changed = rows.filter(r => differs(r[1]));
+        const shown = diffOnly && !opts.always ? changed : rows;
+        const fmt = opts.format || (v => escapeHTML(v));
+        return `
+          <h2>${title} ${opts.always ? "" : `<small>${changed.length} of ${rows.length} differ</small>`}</h2>
+          <div class="card table-scroll">
+            <table class="cmp-table">
+              <thead><tr><th>${opts.head}</th>${heads}</tr></thead>
+              <tbody>${shown.map(([k, vals]) => `
+                <tr class="${!opts.always && differs(vals) ? "diff-row" : ""}"><td class="mono">${escapeHTML(k)}</td>${vals.map(v =>
+                  `<td class="mono">${v === undefined ? "—" : fmt(v)}</td>`).join("")}</tr>`).join("") ||
+                `<tr><td colspan="${runs.length + 1}" class="empty">All ${rows.length} are identical.</td></tr>`}
+              </tbody>
+            </table>
+          </div>`;
+      };
+      const rowsOf = (kind, skip) => {
+        const maps = runs.map(r => new Map((r.data[kind] || []).map(x => [x.key, x.value])));
+        return [...new Set(maps.flatMap(m => [...m.keys()]))].filter(k => !(skip && skip(k))).sort()
+          .map(k => [k, maps.map(m => m.get(k))]);
+      };
+      const metricRows = rowsOf("metrics");
+      const summary = [
+        ["Status", runs.map(r => r.info.status)],
+        ["Started", runs.map(r => formatTime(r.info.start_time))],
+        ["Duration", runs.map(r => (r.info.end_time ? formatDuration(r.info.end_time - r.info.start_time) : "—"))],
+        ["Run ID", runs.map(r => r.info.run_id)],
+      ];
+
+      main.innerHTML = `
+        <div class="crumbs"><a href="#/experiments">Experiments</a> / <a href="#/experiments/${expID}">${escapeHTML(exp.name)}</a> / Compare</div>
+        <div class="page-head">
+          <h1>Comparing ${runs.length} runs</h1>
+          <label class="check"><input type="checkbox" id="cmp-diff-only" ${diffOnly ? "checked" : ""}> Only differences</label>
+          <button id="cmp-share" class="btn-ghost">Copy link</button>
+        </div>
+        ${allIds.length > MAX_COMPARE ? `<div class="notice">Showing the first ${MAX_COMPARE} of ${allIds.length} selected runs.</div>` : ""}
+        ${runs.length < ids.length ? `<div class="notice">${ids.length - runs.length} selected run(s) could not be loaded.</div>` : ""}
+        <div id="cmp-tables"></div>
+        <div id="cmp-charts"></div>
+        <div id="cmp-extra"></div>`;
+      const paint = () => {
+        $("#cmp-tables", main).innerHTML =
+          table("Latest metrics", metricRows, { head: "Metric", format: v => `<span title="${escapeHTML(String(v))}">${formatNum(v)}</span>` }) +
+          table("Parameters", rowsOf("params"), { head: "Param" });
+        $("#cmp-extra", main).innerHTML =
+          table("Tags", rowsOf("tags", k => k.startsWith("mlflow.") || k === "lmf.starred"), { head: "Tag" }) +
+          table("Runs", summary, { head: "Field", always: true });
+      };
+      paint();
+      this._metricCharts($("#cmp-charts", main),
+        runs.map(r => ({ id: r.info.run_id, name: name(r), href: href(r) })), metricRows.map(r => r[0]), {});
+
+      $("#cmp-share", main).addEventListener("click", () => copyText(location.href, "Link copied"));
+      $("#cmp-diff-only", main).addEventListener("change", ev => {
+        diffOnly = ev.target.checked;
+        const p = new URLSearchParams({ runs: allIds.join(","), mode: diffOnly ? "diff" : "full" });
+        history.replaceState(null, "", `#/experiments/${expID}/compare?${p}`);
+        paint();
+      });
+    },
+
+    // ── Metric charts, shared by the run page and the compare page ───────────
+    //
+    // Charts load when they come into view, a few requests at a time, and one
+    // failing metric does not affect the others. Returns { refresh(keys) }.
+    _metricCharts(host, runs, keys, { asOfMs }) {
+      const PREF = "litemlflow.charts";
+      const prefs = Object.assign({ xMode: "step", logY: false, smooth: 0 }, Prefs.getJSON(PREF, {}));
+      host.innerHTML = `
+        <h2>Metric history</h2>
+        <div class="chart-bar">
+          <div class="proj-toggle" role="group" aria-label="Horizontal axis">
+            <button data-x="step">Step</button><button data-x="time">Time</button><button data-x="relative">Elapsed</button>
+          </div>
+          <label class="check"><input type="checkbox" data-log ${prefs.logY ? "checked" : ""}/> Log scale</label>
+          <label class="check">Smoothing <input type="range" data-smooth min="0" max="0.95" step="0.05" value="${prefs.smooth}" /> <output>${prefs.smooth || "off"}</output></label>
+          <input type="search" data-find placeholder="Find a metric…" aria-label="Find a metric" hidden />
+        </div>
+        <div class="chart-grid"></div>
+        <div class="u-muted-sm" data-single hidden></div>`;
+      const grid = $(".chart-grid", host);
+      const charts = new Map(); // key → {card, chart, seen, series}
+      const view = () => ({ xMode: prefs.xMode, logY: prefs.logY, smooth: prefs.smooth });
+
+      // At most six requests at once; the browser would queue the rest anyway,
+      // but behind them would wait whatever the user clicks next.
+      const queue = [];
+      let active = 0;
+      const pump = () => {
+        while (active < 6 && queue.length && host.isConnected) {
+          active++;
+          queue.shift()().finally(() => { active--; pump(); });
+        }
+      };
+      const history = (run, key) => new Promise((resolve, reject) => {
+        queue.push(() => fetchJSON(`/api/2.0/mlflow/metrics/get-history?run_id=${encodeURIComponent(run.id)}` +
+          `&metric_key=${encodeURIComponent(key)}&downsample=${runs.length > 1 ? 500 : 1000}${asOfMs > 0 ? "&as_of=" + asOfMs : ""}`)
+          .then(resolve, reject));
+        pump();
+      });
+
+      const loadChart = async (key, c) => {
+        const mine = c.seq = (c.seq || 0) + 1;
+        try {
+          const res = await Promise.all(runs.map(r => history(r, key)));
+          if (!host.isConnected || mine !== c.seq) return;
+          const full = Math.max(...res.map(d => d.downsampled_from || 0));
+          const kept = Math.max(...res.map(d => (d.metrics || []).length));
+          // One value per run is a number, not a history: the table shows it.
+          c.single = kept <= 1;
+          layout();
+          if (c.single) return;
+          c.series = res.map((d, i) => ({ name: runs[i].name, href: runs[i].href, points: d.metrics || [] }));
+          const opts = { title: key, series: c.series, note: full > kept ? `${kept} of ${full} points shown` : "", ...view() };
+          if (c.chart) c.chart.update(opts);
+          else c.chart = window.LMFCharts.line(c.body, opts);
+        } catch (err) {
+          if (!c.chart) c.body.innerHTML = `<div class="empty">Could not load: ${errText(err)}</div>`;
+        }
+      };
+
+      const io = new IntersectionObserver(entries => entries.forEach(en => {
+        if (!en.isIntersecting) return;
+        const c = charts.get(en.target.dataset.key);
+        if (!c.seen) { c.seen = true; loadChart(en.target.dataset.key, c); }
+      }), { rootMargin: "300px" });
+      this.onLeave(() => io.disconnect());
+
+      const find = $("[data-find]", host);
+      const layout = () => {
+        const q = find.value.trim().toLowerCase();
+        charts.forEach((c, k) => { c.card.hidden = c.single || (!!q && !k.toLowerCase().includes(q)); });
+        const single = [...charts.values()].filter(c => c.single).length;
+        const note = $("[data-single]", host);
+        note.hidden = !single;
+        note.textContent = `${single} metric${single === 1 ? " has" : "s have"} a single value, shown in the table above.`;
+        host.hidden = single === charts.size;
+      };
+      const add = list => {
+        list.forEach(key => {
+          if (charts.has(key)) return;
+          const card = document.createElement("div");
+          card.className = "card chart-card";
+          card.dataset.key = key;
+          card.innerHTML = `<div class="chart-title" title="${escapeHTML(key)}">${escapeHTML(key)}</div><div class="chart-body"></div>`;
+          charts.set(key, { card, body: $(".chart-body", card), seen: false });
+          grid.appendChild(card);
+          io.observe(card);
+        });
+        find.hidden = charts.size < 7;
+        layout();
+      };
+
+      const redraw = () => {
+        Prefs.setJSON(PREF, prefs);
+        $$("[data-x]", host).forEach(b => { const on = b.dataset.x === prefs.xMode; b.classList.toggle("active", on); b.setAttribute("aria-pressed", on); });
+        charts.forEach(c => { if (c.chart) c.chart.update(view()); });
+      };
+      $$("[data-x]", host).forEach(b => b.addEventListener("click", () => { prefs.xMode = b.dataset.x; redraw(); }));
+      $("[data-log]", host).addEventListener("change", ev => { prefs.logY = ev.target.checked; redraw(); });
+      $("[data-smooth]", host).addEventListener("input", ev => {
+        prefs.smooth = Number(ev.target.value);
+        $("output", host).textContent = prefs.smooth || "off";
+        redraw();
+      });
+      find.addEventListener("input", layout);
+
+      add(keys);
+      redraw();
+      return {
+        refresh(now) {
+          add(now);
+          charts.forEach((c, k) => { if (c.seen) loadChart(k, c); });
+        },
+      };
     },
 
     // ── Run detail ───────────────────────────────────────────────────────────
     async renderRun(expID, runID) {
       const main = $("#app");
       const STARRED_TAG = "lmf.starred";
+      // ?as_of=<unix_ms> shows the run as it was at that moment (read-only).
+      const asOfMs = parseInt(hashQuery().get("as_of"), 10) || 0;
+      const dataURL = `/api/v1/runs/${runID}/data` + (asOfMs > 0 ? `?as_of=${asOfMs}` : "");
 
-      // v1.5 time-travel: optional ?as_of=<unix_ms> in the hash. The
-      // picker below lets the user pick a wall-clock datetime; we convert
-      // to unix-ms for the API call.
-      const hashParams = new URLSearchParams(location.hash.split("?")[1] || "");
-      const asOfMs = parseInt(hashParams.get("as_of"), 10) || 0;
-
+      let data, noteRes, lineageRes, exp;
       try {
-        const dataURL = `/api/v1/runs/${runID}/data` + (asOfMs > 0 ? `?as_of=${asOfMs}` : "");
-        const [data, noteRes, lineageRes] = await Promise.all([
+        [data, noteRes, lineageRes, exp] = await Promise.all([
           fetchJSON(dataURL),
           fetchJSON(`/api/v1/runs/${runID}/note`).catch(() => null),
           fetchJSON(`/api/v1/runs/${runID}/lineage`).catch(() => null),
+          fetchJSON(`/api/2.0/mlflow/experiments/get?experiment_id=${expID}`).then(d => d.experiment).catch(() => null),
         ]);
-        const params = (data.params || []).map(p => `<tr><td>${escapeHTML(p.Key || p.key)}</td><td class="mono">${escapeHTML(p.Value || p.value)}</td></tr>`).join("");
-        const allTags = data.tags || [];
-        const isStarred = allTags.some(t => (t.Key || t.key) === STARRED_TAG && (t.Value || t.value) === "true");
-        const visibleTags = allTags.filter(t => (t.Key || t.key) !== STARRED_TAG);
-        const tags = visibleTags.map(t => `<span class="tag">${escapeHTML(t.Key || t.key)}=${escapeHTML(t.Value || t.value)}</span>`).join(" ");
-        const metrics = data.metrics || [];
-        const isTrace = data.kind === "trace";
-        const starIcon = isStarred ? "&#9733;" : "&#9734;";
-
-        // Build lineage section
-        const lineageHTML = this._renderLineage(expID, runID, lineageRes);
-
-        main.innerHTML = `
-          <div class="crumbs">
-            <a href="#/experiments">Experiments</a> /
-            <a href="#/experiments/${expID}">exp ${expID}</a> / ${data.id}
-          </div>
-          <div style="display:flex;align-items:center;gap:10px;margin-bottom:6px;flex-wrap:wrap">
-            <h1 style="margin:0;flex:1;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
-              <button id="star-btn" class="btn-ghost star-btn" title="${isStarred ? "Unstar" : "Star"} this run" style="font-size:20px;padding:2px 6px">${starIcon}</button>
-              <span id="run-name-display" class="run-name-display">${escapeHTML(data.name || "(unnamed run)")}</span>
-              <button id="rename-btn" class="btn-ghost" title="Rename run" style="font-size:13px;padding:2px 6px">&#9998;</button>
-              <span class="kind-pill">${data.kind}</span>
-              <span class="status-pill status-${data.status}">${data.status}</span>
-            </h1>
-            <button id="share-btn" class="btn-ghost" style="white-space:nowrap" title="Copy link">🔗 Share</button>
-          </div>
-
-          ${this._renderTimeTravelBar(expID, runID, asOfMs, data)}
-
-          <div class="card">
-            <div class="kv-table">
-              <table>
-                <tr><td>Run ID</td><td class="mono">${data.id}</td></tr>
-                <tr><td>Started</td><td>${formatTime(data.start_time)}</td></tr>
-                <tr><td>Duration</td><td>${data.end_time ? formatDuration(data.end_time - data.start_time) : "running"}</td></tr>
-                <tr><td>Artifact URI</td><td class="mono">${escapeHTML(data.artifact_uri)}</td></tr>
-                <tr><td>Tags</td><td class="tag-list" id="run-tags-cell">${tags || "—"}</td></tr>
-              </table>
-            </div>
-          </div>
-
-          ${lineageHTML}
-
-          <div class="run-grid">
-            <div class="card">
-              <h2 style="margin-top:0">Params</h2>
-              <table class="kv-table">${params || `<tr><td colspan="2" class="empty">none</td></tr>`}</table>
-            </div>
-            <div class="card">
-              <h2 style="margin-top:0">Latest metrics</h2>
-              <table class="kv-table">
-                ${metrics.map(m => `<tr><td>${escapeHTML(m.Key || m.key)}</td><td class="numeric">${(m.Value ?? m.value).toPrecision(6)}</td></tr>`).join("") || `<tr><td colspan="2" class="empty">none</td></tr>`}
-              </table>
-            </div>
-          </div>
-
-          ${isTrace ? this.renderSpanWaterfall(data.spans || []) : await this.renderMetricCharts(data.id, metrics, asOfMs)}
-
-          <div class="section" id="notes-section">
-            <h2>Notes</h2>
-            ${this._renderNoteCard(noteRes)}
-          </div>
-
-          <div class="section" id="artifacts-section">
-            <h2>Artifacts</h2>
-            <div id="artifacts-list"><span style="color:var(--fg-muted);font-size:13px">Loading…</span></div>
-          </div>
-        `;
-        // ── Time-travel picker ───────────────────────────────────────────────
-        this._wireTimeTravelBar(expID, runID);
-
-        // ── Star toggle ───────────────────────────────────────────────────────
-        let currentlyStarred = isStarred;
-        const starBtn = $("#star-btn");
-        starBtn.addEventListener("click", async () => {
-          try {
-            if (currentlyStarred) {
-              await fetchJSON("/api/2.0/mlflow/runs/delete-tag", {
-                method: "POST",
-                body: JSON.stringify({ run_id: runID, key: STARRED_TAG }),
-              });
-              currentlyStarred = false;
-            } else {
-              await fetchJSON("/api/2.0/mlflow/runs/set-tag", {
-                method: "POST",
-                body: JSON.stringify({ run_id: runID, key: STARRED_TAG, value: "true" }),
-              });
-              currentlyStarred = true;
-            }
-            starBtn.innerHTML = currentlyStarred ? "&#9733;" : "&#9734;";
-            starBtn.title = currentlyStarred ? "Unstar this run" : "Star this run";
-          } catch (err) {
-            alert("Failed to update star: " + err);
-          }
-        });
-
-        // ── Rename ────────────────────────────────────────────────────────────
-        let currentName = data.name || "";
-        const nameDisplay = $("#run-name-display");
-        const renameBtn = $("#rename-btn");
-
-        const startRename = () => {
-          const inp = document.createElement("input");
-          inp.type = "text";
-          inp.value = currentName;
-          inp.className = "run-rename-input";
-          inp.style.cssText = "font-size:inherit;font-weight:inherit;border:1px solid var(--accent);border-radius:4px;padding:2px 6px;min-width:200px;background:var(--bg-card);color:var(--fg)";
-          nameDisplay.replaceWith(inp);
-          inp.focus();
-          inp.select();
-
-          const commitRename = async () => {
-            const newName = inp.value.trim();
-            if (!newName) {
-              inp.style.borderColor = "var(--error)";
-              return;
-            }
-            try {
-              await fetchJSON("/api/2.0/mlflow/runs/update", {
-                method: "POST",
-                body: JSON.stringify({ run_id: runID, run_name: newName }),
-              });
-              currentName = newName;
-              const span = document.createElement("span");
-              span.id = "run-name-display";
-              span.className = "run-name-display";
-              span.textContent = newName;
-              inp.replaceWith(span);
-            } catch (err) {
-              alert("Rename failed: " + err);
-              const span = document.createElement("span");
-              span.id = "run-name-display";
-              span.className = "run-name-display";
-              span.textContent = currentName;
-              inp.replaceWith(span);
-            }
-          };
-
-          inp.addEventListener("keydown", e => {
-            if (e.key === "Enter") { e.preventDefault(); commitRename(); }
-            if (e.key === "Escape") {
-              const span = document.createElement("span");
-              span.id = "run-name-display";
-              span.className = "run-name-display";
-              span.textContent = currentName;
-              inp.replaceWith(span);
-            }
-          });
-          inp.addEventListener("blur", commitRename);
-        };
-
-        renameBtn.addEventListener("click", startRename);
-        nameDisplay.addEventListener("dblclick", startRename);
-
-        // ── Notes wiring ──────────────────────────────────────────────────────
-        this._wireNoteCard(runID, noteRes);
-
-        // ── Artifact preview (lazy) ───────────────────────────────────────────
-        this._loadArtifactPreview(runID);
-
-        // ── Share button (W7.B) ───────────────────────────────────────────────
-        const shareBtn = $("#share-btn");
-        if (shareBtn) {
-          shareBtn.addEventListener("click", () => {
-            navigator.clipboard.writeText(location.href).then(() => {
-              showToast("Link copied");
-            }).catch(() => {
-              prompt("Copy this URL:", location.href);
-            });
-          });
-        }
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed to load: ${errText(err)}</div>`;
+        return;
       }
+      if (!main.isConnected) return;
+
+      // The native API has served both Key/Value and key/value.
+      const kv = list => (list || []).map(x => ({ key: x.Key ?? x.key, value: x.Value ?? x.value }));
+      const allTags = kv(data.tags);
+      let starred = allTags.some(t => t.key === STARRED_TAG && t.value === "true");
+      const tags = allTags.filter(t => t.key !== STARRED_TAG && !t.key.startsWith("mlflow."));
+      const isTrace = data.kind === "trace" || (data.spans || []).length > 0;
+      const shortID = runID.slice(0, 8);
+      let name = data.name || "";
+      this.title(name || shortID);
+
+      const kvRows = (list, cls, fmt) => list.map(x => `<tr><td>${escapeHTML(x.key)}</td><td class="${cls}">${fmt(x.value)}</td></tr>`).join("") ||
+        `<tr><td class="u-muted-sm">None logged.</td></tr>`;
+      const metricRows = list => kvRows(list, "numeric", v => `<span title="${escapeHTML(String(v))}">${formatNum(v)}</span>`);
+      const pill = st => `<span class="status-pill status-${escapeHTML(st)}">${escapeHTML(st)}</span>`;
+      const durationOf = d => (d.end_time ? formatDuration(d.end_time - d.start_time)
+        : d.status === "RUNNING" && !asOfMs ? formatDuration(Date.now() - d.start_time) + " so far" : "—");
+
+      main.innerHTML = `
+        <div class="crumbs">
+          <a href="#/experiments">Experiments</a> /
+          <a href="#/experiments/${expID}">${escapeHTML(exp ? exp.name : "exp " + expID)}</a> / <span id="crumb-run">${escapeHTML(name || shortID)}</span>
+        </div>
+        <div class="page-head">
+          <h1>
+            ${asOfMs ? "" : `<button id="star-btn" class="btn-ghost star-btn"></button>`}
+            <span id="run-name-slot"></span>
+            ${data.kind && data.kind !== "classic" ? `<span class="kind-pill">${escapeHTML(data.kind)}</span>` : ""}
+            <span id="run-status">${pill(data.status)}</span>
+            ${data.status === "RUNNING" && !asOfMs ? `<span class="live" title="This page updates while the run is in progress">live</span>` : ""}
+          </h1>
+          <button id="share-btn" class="btn-ghost">Copy link</button>
+          <details class="menu" id="tt-menu">
+            <summary class="btn">History</summary>
+            <form class="menu-pop menu-right" id="tt-form">
+              <label for="tt-picker">Show params, tags and metrics as they were at</label>
+              <input id="tt-picker" type="datetime-local" step="1" value="${toLocalInput(asOfMs || Date.now())}" max="${toLocalInput(Date.now())}" required />
+              <button type="submit" class="btn-primary">Show</button>
+            </form>
+          </details>
+          ${asOfMs ? "" : `<button id="run-delete" class="btn-danger">Delete</button>`}
+        </div>
+        ${asOfMs ? `<div class="notice">Snapshot as of <strong>${formatTime(asOfMs)}</strong>, read-only. <a href="#/experiments/${expID}/runs/${runID}">Back to the current state</a></div>` : ""}
+
+        <div class="run-facts">
+          <span>Started <b>${formatTime(data.start_time)}</b></span>
+          <span>Duration <b id="run-duration">${durationOf(data)}</b></span>
+          <span>ID <button class="btn-link mono" id="copy-id" title="Copy the run ID">${escapeHTML(runID)}</button></span>
+        </div>
+        ${tags.length ? `<div class="tag-list">${tags.map(t => `<span class="tag">${escapeHTML(t.key)}=${escapeHTML(t.value)}</span>`).join("")}</div>` : ""}
+
+        ${isTrace ? `<h2>Trace</h2><div id="run-trace"></div>` : ""}
+        <div class="run-grid">
+          <div class="card"><h2 class="u-mt-0">Latest metrics</h2><table class="kv-table" id="run-metrics">${metricRows(kv(data.metrics))}</table></div>
+          <div class="card"><h2 class="u-mt-0">Params</h2><table class="kv-table" id="run-params">${kvRows(kv(data.params), "mono", v => escapeHTML(v))}</table></div>
+        </div>
+        <div id="run-charts"></div>
+        ${this._renderLineage(expID, runID, lineageRes)}
+        <div class="section" id="notes-section"><h2>Notes</h2>${this._renderNoteCard(noteRes, !!asOfMs)}</div>
+        <div class="section">
+          <h2>Artifacts</h2>
+          <div class="card" id="artifacts-list"></div>
+          <div class="u-muted-xs artifact-uri">${escapeHTML(data.artifact_uri || "")}</div>
+        </div>`;
+
+      const el = id => $("#" + id, main);
+      if (isTrace) window.LMFTrace.render(el("run-trace"), data.spans || []);
+      const charts = this._metricCharts(el("run-charts"), [{ id: runID, name: name || shortID }], kv(data.metrics).map(m => m.key), { asOfMs });
+      this._loadArtifacts(el("artifacts-list"), runID);
+
+      el("share-btn").addEventListener("click", () => copyText(location.href, "Link copied"));
+      el("copy-id").addEventListener("click", () => copyText(runID, "Run ID copied"));
+      el("tt-form").addEventListener("submit", ev => {
+        ev.preventDefault();
+        const ms = new Date(el("tt-picker").value).getTime();
+        if (ms > 0) location.hash = `#/experiments/${expID}/runs/${runID}?as_of=${Math.min(ms, Date.now())}`;
+      });
+
+      this._runName(el("run-name-slot"), runID, name, !!asOfMs, next => {
+        name = next;
+        el("crumb-run").textContent = next;
+        this.title(next);
+      });
+      if (asOfMs) return; // a snapshot has nothing to edit or refresh
+      this._wireNoteCard(runID, noteRes);
+
+      const starBtn = el("star-btn");
+      const paintStar = () => {
+        starBtn.textContent = starred ? "★" : "☆";
+        starBtn.title = starred ? "Unstar this run" : "Star this run";
+        starBtn.setAttribute("aria-label", starBtn.title);
+        starBtn.setAttribute("aria-pressed", starred);
+      };
+      paintStar();
+      starBtn.addEventListener("click", async () => {
+        starBtn.disabled = true;
+        try {
+          if (starred) await postJSON("/api/2.0/mlflow/runs/delete-tag", { run_id: runID, key: STARRED_TAG });
+          else await postJSON("/api/2.0/mlflow/runs/set-tag", { run_id: runID, key: STARRED_TAG, value: "true" });
+          starred = !starred;
+          paintStar();
+        } catch (err) { showError("Could not update the star", err); }
+        starBtn.disabled = false;
+      });
+
+      el("run-delete").addEventListener("click", async () => {
+        if (!await Modal.confirm({
+          title: "Delete this run?", danger: true, primaryLabel: "Delete",
+          message: "It moves to the Deleted view of its experiment, where you can restore it.",
+        })) return;
+        try {
+          await postJSON("/api/2.0/mlflow/runs/delete", { run_id: runID });
+          showToast("Run deleted");
+          location.hash = `#/experiments/${expID}`;
+        } catch (err) { showError("Delete failed", err); }
+      });
+
+      // ── Live updates while the run is in progress ──────────────────────────
+      if (data.status !== "RUNNING") return;
+      let busy = false;
+      const timer = setInterval(async () => {
+        if (busy || document.hidden) return;
+        busy = true;
+        try {
+          const now = await fetchJSON(dataURL);
+          if (!main.isConnected) return;
+          const metrics = kv(now.metrics);
+          const before = el("run-metrics").innerHTML;
+          el("run-metrics").innerHTML = metricRows(metrics);
+          el("run-params").innerHTML = kvRows(kv(now.params), "mono", v => escapeHTML(v));
+          el("run-duration").textContent = durationOf(now);
+          el("run-status").innerHTML = pill(now.status);
+          // Equal latest values can still mean new points, so also refresh once
+          // the run ends; in between, only when something moved.
+          if (before !== el("run-metrics").innerHTML || now.status !== "RUNNING") charts.refresh(metrics.map(m => m.key));
+          if (now.status !== "RUNNING") {
+            clearInterval(timer);
+            const live = $(".live", main);
+            if (live) live.remove();
+          }
+        } catch { /* server restart or network: try again next time */ }
+        finally { busy = false; }
+      }, 5000);
+      this.onLeave(() => clearInterval(timer));
     },
 
-    _renderNoteCard(noteRes) {
+    // Run name with in-place editing. Enter or leaving the field saves,
+    // Escape restores; `done` makes sure only one of them counts.
+    _runName(slot, runID, name, readOnly, onRenamed) {
+      const show = () => {
+        slot.innerHTML = `<span class="run-name-display">${escapeHTML(name || "(unnamed run)")}</span>` +
+          (readOnly ? "" : ` <button class="btn-ghost btn-sm" title="Rename" aria-label="Rename run">✎</button>`);
+        if (readOnly) return;
+        $("button", slot).addEventListener("click", edit);
+        $("span", slot).addEventListener("dblclick", edit);
+      };
+      const edit = () => {
+        const inp = document.createElement("input");
+        inp.type = "text";
+        inp.value = name;
+        inp.className = "run-rename-input";
+        inp.setAttribute("aria-label", "Run name");
+        slot.replaceChildren(inp);
+        inp.focus();
+        inp.select();
+        let done = false;
+        const finish = async save => {
+          if (done) return;
+          done = true;
+          const next = inp.value.trim();
+          if (save && next && next !== name) {
+            try {
+              await postJSON("/api/2.0/mlflow/runs/update", { run_id: runID, run_name: next });
+              name = next;
+              onRenamed(name);
+            } catch (err) { showError("Rename failed", err); }
+          }
+          show();
+        };
+        inp.addEventListener("keydown", ev => {
+          if (ev.key === "Enter") { ev.preventDefault(); finish(true); }
+          if (ev.key === "Escape") { ev.stopPropagation(); finish(false); }
+        });
+        inp.addEventListener("blur", () => finish(true));
+      };
+      show();
+    },
+
+    _renderNoteCard(noteRes, readOnly) {
       const hasNote = noteRes && noteRes.content;
       const md = hasNote ? renderMarkdown(noteRes.content) : "";
       const meta = hasNote
@@ -2192,16 +2311,16 @@ mlflow.log_metric("loss", 0.42)</pre>
           <div id="note-view-mode" ${hasNote ? "" : 'style="display:none"'}>
             <div class="note-rendered" id="note-rendered">${md}</div>
             ${meta}
-            <button class="btn-ghost" id="note-edit-btn" style="margin-top:8px;font-size:12px">Edit</button>
+            ${readOnly ? "" : `<button class="btn-ghost btn-sm" id="note-edit-btn">Edit</button>`}
           </div>
-          <div id="note-edit-mode" ${hasNote ? 'style="display:none"' : ""}>
-            <textarea id="note-textarea" rows="6" style="width:100%;font-family:var(--mono);font-size:12px;background:var(--bg-card);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:8px;resize:vertical">${hasNote ? escapeHTML(noteRes.content) : ""}</textarea>
+          <div id="note-edit-mode" style="display:none">
+            <textarea id="note-textarea" aria-label="Note (Markdown)" rows="6" style="width:100%;font-family:var(--mono);font-size:12px;background:var(--bg-card);color:var(--fg);border:1px solid var(--border);border-radius:6px;padding:8px;resize:vertical">${hasNote ? escapeHTML(noteRes.content) : ""}</textarea>
             <div style="display:flex;gap:8px;margin-top:8px">
-              <button id="note-save-btn" style="background:var(--accent);color:#fff;border-color:var(--accent)">Save</button>
+              <button id="note-save-btn" class="btn-primary">Save</button>
               <button class="btn-ghost" id="note-cancel-btn">Cancel</button>
             </div>
           </div>
-          ${!hasNote ? `<button class="btn-ghost" id="note-add-btn" style="font-size:13px">+ Add note</button>` : ""}
+          ${hasNote ? "" : readOnly ? `<span class="u-muted-sm">No note.</span>` : `<button class="btn-ghost" id="note-add-btn">+ Add note</button>`}
         </div>`;
     },
 
@@ -2258,128 +2377,82 @@ mlflow.log_metric("loss", 0.42)</pre>
               this._wireNoteCard(runID, newContent ? resp : null);
             }
           } catch (err) {
-            alert("Failed to save note: " + err);
+            showError("Failed to save note", err);
           }
         });
       }
     },
 
-    async _loadArtifactPreview(runID) {
-      const container = $("#artifacts-list");
-      if (!container) return;
+    // Artifact tree. Directories load their children when opened, files load a
+    // preview; both only once.
+    async _loadArtifacts(box, runID, dir) {
+      const PREVIEW = 64 * 1024;
+      const url = path => `/api/2.0/mlflow-artifacts/artifacts/${encodeURIComponent(runID)}/${encodePath(path)}`;
+      box.innerHTML = `<span class="u-muted-sm">Loading…</span>`;
+      let files;
       try {
-        const data = await fetchJSON(`/api/2.0/mlflow/artifacts/list?run_id=${runID}`);
-        const files = data.files || [];
-        if (!files.length) {
-          container.innerHTML = `<span style="color:var(--fg-muted);font-size:13px">No artifacts.</span>`;
-          return;
-        }
-        container.innerHTML = files.map(f => {
-          const path = f.path || "";
-          const size = f.file_size != null ? ` <span style="color:var(--fg-muted);font-size:11px">(${formatBytes(f.file_size)})</span>` : "";
-          const ext = path.split(".").pop().toLowerCase();
-          const dlURL = `/api/2.0/mlflow-artifacts/artifacts/${encodeURIComponent(runID)}/${encodeURI(path)}`;
-          return `
-            <details class="artifact-entry" data-path="${escapeHTML(path)}" data-ext="${escapeHTML(ext)}" data-run="${escapeHTML(runID)}">
-              <summary style="cursor:pointer;font-family:var(--mono);font-size:12px;padding:4px 0">
-                ${escapeHTML(path)}${size}
-                <a href="${escapeHTML(dlURL)}" download="${escapeHTML(path.split("/").pop())}" class="artifact-dl" style="margin-left:8px;font-size:11px">&#x2B07; download</a>
-              </summary>
-              <div class="artifact-preview-slot" style="margin-top:4px"></div>
-            </details>`;
-        }).join("");
-
-        // Download link must not toggle the surrounding <details>.
-        $$(".artifact-dl", container).forEach(a => a.addEventListener("click", e => e.stopPropagation()));
-
-        // Lazy preview — only fetch when <details> is opened.
-        $$(".artifact-entry", container).forEach(det => {
-          det.addEventListener("toggle", async () => {
-            if (!det.open) return;
-            const slot = $(".artifact-preview-slot", det);
-            if (slot.dataset.loaded) return;
-            slot.dataset.loaded = "1";
-            const ext = det.dataset.ext;
-            const path = det.dataset.path;
-            const rID = det.dataset.run;
-            const previewURL = `/api/2.0/mlflow-artifacts/artifacts/${encodeURIComponent(rID)}/${encodeURI(path)}`;
-
-            if (["png", "jpg", "jpeg", "gif", "svg"].includes(ext)) {
-              slot.innerHTML = `<img src="${escapeHTML(previewURL)}" alt="${escapeHTML(path)}" style="max-height:280px;max-width:100%;border-radius:4px;display:block;margin-top:4px" />`;
-            } else if (["json", "txt", "md", "log", "yaml", "yml", "csv"].includes(ext)) {
-              try {
-                // Fetch at most 4 KB
-                const resp = await fetch(previewURL, { headers: { Range: "bytes=0-4095" } });
-                const text = await resp.text();
-                const snippet = text.slice(0, 4096);
-
-                if (ext === "json") {
-                  let pretty;
-                  try { pretty = JSON.stringify(JSON.parse(snippet), null, 2); } catch { pretty = snippet; }
-                  slot.innerHTML = `<pre class="artifact-pre">${escapeHTML(pretty)}</pre>`;
-                } else if (ext === "csv") {
-                  slot.innerHTML = renderCSVPreview(snippet);
-                } else {
-                  slot.innerHTML = `<pre class="artifact-pre">${escapeHTML(snippet)}</pre>`;
-                }
-              } catch (e) {
-                slot.innerHTML = `<span style="color:var(--fg-muted);font-size:11px">Preview unavailable.</span>`;
-              }
-            } else {
-              slot.innerHTML = `<span style="color:var(--fg-muted);font-size:11px">No preview for this file type.</span>`;
-            }
-          });
-        });
-      } catch {
-        container.innerHTML = `<span style="color:var(--fg-muted);font-size:13px">Could not list artifacts.</span>`;
+        const data = await fetchJSON(`/api/2.0/mlflow/artifacts/list?run_id=${runID}` + (dir ? `&path=${encodeURIComponent(dir)}` : ""));
+        files = data.files || [];
+      } catch (err) {
+        box.innerHTML = `<span class="u-muted-sm">Could not list artifacts: ${errText(err)}</span>`;
+        return;
       }
-    },
+      if (!files.length) {
+        box.innerHTML = `<span class="u-muted-sm">${dir ? "Empty folder." : "No artifacts."}</span>`;
+        return;
+      }
+      files.sort((a, b) => (b.is_dir ? 1 : 0) - (a.is_dir ? 1 : 0) || a.path.localeCompare(b.path));
+      box.innerHTML = "";
 
-    // v1.5 time-travel: bar above the run detail card. Shows whether the
-    // page is rendering current state or a historical snapshot, and lets
-    // the user pick a datetime to time-travel to. Picker uses native
-    // <input type="datetime-local"> for cross-browser support; the value
-    // is converted to unix-ms before being put on the hash.
-    _renderTimeTravelBar(expID, runID, asOfMs, data) {
-      const inputValue = asOfMs > 0
-        ? new Date(asOfMs).toISOString().slice(0, 16)
-        : "";
-      // Default datetime-local max to "now" — picking the future is
-      // rejected server-side anyway (M1).
-      const maxValue = new Date().toISOString().slice(0, 16);
-      const banner = asOfMs > 0
-        ? `<span class="tt-banner">Snapshot as of <strong>${formatTime(asOfMs)}</strong> · current view is read-only</span>`
-        : `<span class="u-muted-xs">Current state. Pick a datetime to view this run as it was at that moment.</span>`;
-      const clearBtn = asOfMs > 0
-        ? `<button id="tt-clear" class="btn-ghost" title="Return to current state">Clear</button>`
-        : "";
-      return `
-        <div class="card tt-bar" style="margin-bottom:10px;padding:10px 14px;display:flex;align-items:center;gap:14px;flex-wrap:wrap">
-          ${banner}
-          <label class="u-muted-xs" style="margin-left:auto;display:flex;align-items:center;gap:6px">
-            Time-travel
-            <input id="tt-picker" type="datetime-local" value="${inputValue}" max="${maxValue}" step="1" style="font-family:inherit"/>
-          </label>
-          ${clearBtn}
-        </div>`;
-    },
-
-    _wireTimeTravelBar(expID, runID) {
-      const picker = $("#tt-picker");
-      if (!picker) return;
-      picker.addEventListener("change", () => {
-        const v = picker.value;
-        if (!v) {
-          location.hash = `#/experiments/${expID}/runs/${runID}`;
+      const preview = async (slot, path) => {
+        const ext = path.includes(".") ? path.split(".").pop().toLowerCase() : "";
+        if (["png", "jpg", "jpeg", "gif", "svg", "webp"].includes(ext)) {
+          slot.innerHTML = `<img class="artifact-img" src="${escapeHTML(url(path))}" alt="${escapeHTML(path)}" />`;
           return;
         }
-        const ms = new Date(v).getTime();
-        if (Number.isNaN(ms) || ms <= 0) return;
-        location.hash = `#/experiments/${expID}/runs/${runID}?as_of=${ms}`;
-      });
-      const clear = $("#tt-clear");
-      if (clear) clear.addEventListener("click", () => {
-        location.hash = `#/experiments/${expID}/runs/${runID}`;
+        if (!["json", "txt", "md", "log", "yaml", "yml", "csv", "tsv", "py", "toml", "ini", "cfg", "sh", "sql", "xml", "html", "jsonl", "mlmodel", ""].includes(ext)) {
+          slot.innerHTML = `<span class="u-muted-sm">No preview for this file type.</span>`;
+          return;
+        }
+        try {
+          const resp = await request(url(path), { headers: { Range: `bytes=0-${PREVIEW - 1}` } });
+          const total = Number((resp.headers.get("Content-Range") || "").split("/")[1]) || 0;
+          const text = (await resp.text()).slice(0, PREVIEW);
+          const cutOff = total > PREVIEW;
+          if (!text) {
+            slot.innerHTML = `<span class="u-muted-sm">Empty file.</span>`;
+          } else if (text.includes("\u0000")) {
+            slot.innerHTML = `<span class="u-muted-sm">Binary file, no preview.</span>`;
+          } else if (ext === "csv") {
+            slot.innerHTML = renderCSVPreview(text, cutOff);
+          } else {
+            let shown = text;
+            if (ext === "json" && !cutOff) { try { shown = JSON.stringify(JSON.parse(text), null, 2); } catch { /* show as is */ } }
+            slot.innerHTML = `<pre class="artifact-pre">${escapeHTML(shown)}</pre>` +
+              (cutOff ? `<div class="u-muted-xs">First ${formatBytes(PREVIEW)} of ${formatBytes(total)}.</div>` : "");
+          }
+        } catch (err) {
+          // A range on an empty file is answered with 416.
+          slot.innerHTML = `<span class="u-muted-sm">${err.status === 416 ? "Empty file." : "Preview unavailable: " + errText(err)}</span>`;
+        }
+      };
+
+      files.forEach(f => {
+        const base = f.path.split("/").pop();
+        const det = document.createElement("details");
+        det.className = "artifact-entry";
+        det.innerHTML = `
+          <summary>${f.is_dir ? "📁 " : ""}${escapeHTML(base)}${f.is_dir ? "/" : ` <span class="u-muted-xs">${formatBytes(f.file_size || 0)}</span>
+            <a href="${escapeHTML(url(f.path))}" download="${escapeHTML(base)}">Download</a>`}</summary>
+          <div class="artifact-slot"></div>`;
+        const slot = $(".artifact-slot", det);
+        det.addEventListener("toggle", ev => {
+          if (ev.target !== det || !det.open || slot.dataset.loaded) return;
+          slot.dataset.loaded = "1";
+          if (f.is_dir) this._loadArtifacts(slot, runID, f.path);
+          else preview(slot, f.path);
+        });
+        box.appendChild(det);
       });
     },
 
@@ -2409,8 +2482,8 @@ mlflow.log_metric("loss", 0.42)</pre>
         return `<a href="${href}" class="lineage-node lineage-dataset">${label}</a>`;
       };
 
-      // Build ancestor chain (outermost ancestor first)
-      const ancestorChain = ancestors.map(r =>
+      // The API lists the direct parent first; the chain reads top-down.
+      const ancestorChain = ancestors.slice().reverse().map(r =>
         `<div class="lineage-item lineage-ancestor">${runLink(r)}</div><div class="lineage-arrow">↓</div>`
       ).join("");
 
@@ -2460,10 +2533,11 @@ mlflow.log_metric("loss", 0.42)</pre>
           `/api/v1/runs/${runID}/lineage?direction=${direction}&depth=${depth}&fanout=${fanout}`,
         );
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load lineage: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed to load lineage: ${errText(err)}</div>`;
         return;
       }
 
+      if (!main.isConnected) return;
       const run = lineage.run || {};
       const ancestors = lineage.ancestors || [];
       const descendants = lineage.descendants || [];
@@ -2544,6 +2618,7 @@ mlflow.log_metric("loss", 0.42)</pre>
       // Use the project-wide escapeHTML for both element-content and
       // attribute contexts — it handles &, <, >, ", and ' uniformly.
       const escAttr = s => escapeHTML(s);
+      const clip = (t, n) => (t.length > n ? t.slice(0, n - 1) + "…" : t);
       const renderRunNode = (r) => {
         const p = pos.get(r.id);
         const isCurrent = r.id === run.id;
@@ -2554,7 +2629,7 @@ mlflow.log_metric("loss", 0.42)</pre>
         return `
           <g class="${cls}" data-href="#/experiments/${targetExp}/runs/${r.id}" tabindex="0" role="link" aria-label="Open run ${escAttr(label)}">
             <rect x="${p.x}" y="${p.y}" width="${nodeW}" height="${nodeH}" rx="6"></rect>
-            <text x="${p.x + 12}" y="${p.y + 18}" class="lin-node-label">${escapeHTML(label)}</text>
+            <text x="${p.x + 12}" y="${p.y + 18}" class="lin-node-label">${escapeHTML(clip(label, 22))}</text>
             <text x="${p.x + 12}" y="${p.y + 34}" class="lin-node-sub">${sub}${isCurrent ? " · this run" : ""}</text>
           </g>`;
       };
@@ -2570,7 +2645,7 @@ mlflow.log_metric("loss", 0.42)</pre>
         return `
           <g class="lin-node lin-node-dataset" data-href="${href}" tabindex="0" role="link" aria-label="Open dataset ${escAttr(d.name)}">
             <rect x="${x}" y="${dsY}" width="${dsW}" height="${dsH}" rx="6"></rect>
-            <text x="${x + 10}" y="${dsY + 20}" class="lin-node-label">${escapeHTML(label)}</text>
+            <text x="${x + 10}" y="${dsY + 20}" class="lin-node-label">${escapeHTML(clip(label, 20))}</text>
           </g>`;
       };
       const dsEdges = datasets.map((_, i) => {
@@ -2638,38 +2713,107 @@ mlflow.log_metric("loss", 0.42)</pre>
       $("#lin-fanout").addEventListener("change", reroute);
     },
 
-    async renderMetricCharts(runID, metrics, asOfMs) {
-      if (!metrics || metrics.length === 0) return "";
-      const charts = [];
-      for (const m of metrics) {
-        const key = m.Key || m.key;
-        const hist = await fetchJSON(
-          `/api/2.0/mlflow/metrics/get-history?run_id=${runID}&metric_key=${encodeURIComponent(key)}&downsample=1000${asOfMs > 0 ? "&as_of=" + asOfMs : ""}`
-        );
-        charts.push(simpleChart(key, hist.metrics || [], hist.downsampled_from));
-      }
-      return `<h2>Metric history</h2>${charts.join("")}`;
+    // ── Traces ───────────────────────────────────────────────────────────────
+    async renderTraces() {
+      const main = $("#app");
+      const state = { q: hashQuery().get("q") || "", errors: hashQuery().get("errors") === "1", items: [], next: "" };
+      main.innerHTML = `
+        <div class="toolbar">
+          <h1>Traces</h1>
+          <form id="tr-form" role="search"><input type="search" id="tr-q" placeholder="Span name…" aria-label="Find traces by span name" value="${escapeHTML(state.q)}" /></form>
+          <label class="check"><input type="checkbox" id="tr-errors" ${state.errors ? "checked" : ""}/> Only with errors</label>
+          <span class="spacer"></span>
+          <button id="tr-refresh">Refresh</button>
+        </div>
+        <div id="tr-error" class="inline-error" role="alert" hidden></div>
+        <div id="tr-list"></div>
+        <div class="load-more"><button id="tr-more" hidden>Load more</button></div>`;
+      const el = id => $("#" + id, main);
+
+      const paint = () => {
+        const filtered = state.q || state.errors;
+        el("tr-more").hidden = !state.next;
+        el("tr-list").innerHTML = state.items.length ? `
+          <div class="card table-card"><table>
+            <thead><tr><th>Trace</th><th>Started</th><th class="numeric">Duration</th><th class="numeric">Spans</th><th>Status</th><th>Source</th></tr></thead>
+            <tbody>${state.items.map((t, i) => `
+              <tr data-row-index="${i}" data-trace="${escapeHTML(t.trace_id)}">
+                <td><a href="#/traces/${encodeURIComponent(t.trace_id)}">${escapeHTML(t.name || "(unnamed)")}</a> <span class="u-muted-xs mono">${escapeHTML(t.trace_id.slice(0, 8))}</span></td>
+                <td class="nowrap">${formatTime(t.start_time_ns / 1e6)}</td>
+                <td class="numeric">${t.end_time_ns ? window.LMFTrace.duration(t.end_time_ns - t.start_time_ns) : "—"}</td>
+                <td class="numeric">${t.span_count}</td>
+                <td>${t.error_count ? `<span class="status-pill status-FAILED">✕ ${t.error_count} error${t.error_count === 1 ? "" : "s"}</span>` : `<span class="status-pill status-FINISHED">ok</span>`}</td>
+                <td class="u-muted-sm">${t.run_id ? "run " + escapeHTML(t.run_id.slice(0, 8)) : "OpenTelemetry"}</td>
+              </tr>`).join("")}</tbody>
+          </table></div>` : filtered ? `<div class="empty card">No traces match.</div>` : `
+          <div class="empty card">
+            <p>No traces yet. Point any OpenTelemetry exporter at this server:</p>
+            <pre>OTEL_EXPORTER_OTLP_TRACES_ENDPOINT=${escapeHTML(location.origin)}/v1/traces
+OTEL_EXPORTER_OTLP_PROTOCOL=http/protobuf</pre>
+            <p>Spans may carry a <code>litemlflow.run_id</code> attribute to attach them to a run.</p>
+          </div>`;
+      };
+      let seq = 0;
+      const load = async more => {
+        const mine = ++seq;
+        const p = new URLSearchParams();
+        if (state.q) p.set("q", state.q);
+        if (state.errors) p.set("errors", "1");
+        const q = p.toString();
+        history.replaceState(null, "", "#/traces" + (q ? "?" + q : ""));
+        p.set("max_results", "50");
+        if (more) p.set("page_token", state.next);
+        try {
+          const d = await fetchJSON("/api/v1/traces?" + p);
+          if (!main.isConnected || mine !== seq) return;
+          state.items = more ? state.items.concat(d.traces || []) : d.traces || [];
+          state.next = d.next_page_token || "";
+          el("tr-error").hidden = true;
+          paint();
+        } catch (err) {
+          if (!main.isConnected || mine !== seq) return;
+          el("tr-error").textContent = err.message;
+          el("tr-error").hidden = false;
+        }
+      };
+      const search = () => { state.q = el("tr-q").value.trim(); load(false); };
+      el("tr-form").addEventListener("submit", ev => { ev.preventDefault(); search(); });
+      el("tr-q").addEventListener("input", ev => { if (!ev.target.value && state.q) search(); });
+      el("tr-errors").addEventListener("change", ev => { state.errors = ev.target.checked; load(false); });
+      el("tr-refresh").addEventListener("click", () => load(false));
+      el("tr-more").addEventListener("click", () => load(true));
+      el("tr-list").addEventListener("click", ev => {
+        const row = ev.target.closest("tr[data-trace]");
+        if (row && !ev.target.closest("a")) location.hash = `#/traces/${encodeURIComponent(row.dataset.trace)}`;
+      });
+      await load(false);
     },
 
-    renderSpanWaterfall(spans) {
-      if (!spans.length) return "";
-      const t0 = Math.min(...spans.map(s => s.start_time_ns));
-      const t1 = Math.max(...spans.map(s => s.end_time_ns || s.start_time_ns));
-      const span = Math.max(t1 - t0, 1);
-      const rows = spans.map(s => {
-        const start = ((s.start_time_ns - t0) / span) * 100;
-        const width = (((s.end_time_ns || s.start_time_ns) - s.start_time_ns) / span) * 100;
-        return `
-          <div class="span-row">
-            <div>
-              <strong>${escapeHTML(s.name)}</strong>
-              ${s.span_kind ? `<span class="kind-pill">${escapeHTML(s.span_kind)}</span>` : ""}
-              <div class="span-bar" style="margin-left:${start.toFixed(2)}%; width:${Math.max(width, 0.3).toFixed(2)}%"></div>
-            </div>
-            <div class="mono">${formatNS((s.end_time_ns || s.start_time_ns) - s.start_time_ns)}</div>
-          </div>`;
-      }).join("");
-      return `<h2>Trace waterfall</h2><div class="card span-tree">${rows}</div>`;
+    async renderTrace(traceID) {
+      const main = $("#app");
+      let spans;
+      try {
+        spans = (await fetchJSON(`/api/v1/traces/${encodeURIComponent(traceID)}`)).spans || [];
+      } catch (err) {
+        main.innerHTML = `<div class="crumbs"><a href="#/traces">Traces</a></div><div class="empty">Failed to load the trace: ${errText(err)}</div>`;
+        return;
+      }
+      if (!main.isConnected) return;
+      const root = spans.find(s => !s.parent_id) || spans[0] || {};
+      this.title(root.name || "Trace");
+      main.innerHTML = `
+        <div class="crumbs"><a href="#/traces">Traces</a> / ${escapeHTML(traceID.slice(0, 16))}</div>
+        <div class="page-head"><h1>${escapeHTML(root.name || "Trace")}</h1><span id="trace-run"></span>
+          <button id="trace-share" class="btn-ghost">Copy link</button></div>
+        <div id="trace-view"></div>`;
+      window.LMFTrace.render($("#trace-view", main), spans);
+      $("#trace-share", main).addEventListener("click", () => copyText(location.href, "Link copied"));
+      const runID = (spans.find(s => s.run_id) || {}).run_id;
+      if (!runID) return;
+      try {
+        const run = (await fetchJSON(`/api/2.0/mlflow/runs/get?run_id=${encodeURIComponent(runID)}`)).run;
+        $("#trace-run", main).innerHTML = `<a href="#/experiments/${run.info.experiment_id}/runs/${runID}">Open run ${escapeHTML(run.info.run_name || runID.slice(0, 8))}</a>`;
+      } catch { /* the trace is still useful without its run */ }
     },
 
     // ── Prompts list ─────────────────────────────────────────────────────────
@@ -2680,9 +2824,10 @@ mlflow.log_metric("loss", 0.42)</pre>
         const data = await fetchJSON("/api/v1/prompts");
         prompts = data.prompts || [];
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load prompts: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed to load prompts: ${errText(err)}</div>`;
         return;
       }
+      if (!main.isConnected) return;
 
       const rows = prompts.map((p, i) => `
         <tr data-row-index="${i}" data-prompt-name="${escapeHTML(p.name)}">
@@ -2700,10 +2845,10 @@ mlflow.log_metric("loss", 0.42)</pre>
         <p style="color:var(--fg-muted);margin-top:0">
           Versioned, content-addressed text snippets. Aliases like <code>production</code> or <code>candidate</code>
           pin a stable version while you iterate.
-          <a href="/docs/cookbook.md" target="_blank" rel="noopener">See cookbook</a>.
+          <a href="https://github.com/gorevds/litemlflow/blob/master/docs/cookbook.md" target="_blank" rel="noopener noreferrer">Cookbook</a>.
         </p>
         ${prompts.length ? `
-        <div class="card" style="padding:0">
+        <div class="card table-card">
           <table>
             <thead><tr><th>Name</th><th>Latest</th><th>Description</th><th>Created</th></tr></thead>
             <tbody>${rows}</tbody>
@@ -2726,14 +2871,14 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
       });
     },
 
-    _showPromptCreateModal(prefillName) {
+    _showPromptCreateModal(prefillName, prefillContent) {
       const wrap = document.createElement("div");
       wrap.className = "modal-backdrop";
       wrap.innerHTML = `
         <div class="card modal" style="max-width:600px">
-          <h2 style="margin-top:0">Register a new prompt</h2>
+          <h2 style="margin-top:0">${prefillName ? "New version" : "New prompt"}</h2>
           <p style="color:var(--fg-muted);font-size:13px;margin-top:0">
-            The prompt is content-addressed: re-registering identical content under the same name reuses the version.
+            Identical text under the same name reuses the existing version.
           </p>
           <table class="form-table">
             <tr>
@@ -2742,7 +2887,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
             </tr>
             <tr>
               <th><label for="np-content">Content</label></th>
-              <td><textarea id="np-content" rows="8" placeholder="You are a helpful assistant." style="width:100%;font-family:var(--mono);font-size:13px"></textarea></td>
+              <td><textarea id="np-content" rows="8" placeholder="You are a helpful assistant." style="width:100%;font-family:var(--mono);font-size:13px">${escapeHTML(prefillContent || "")}</textarea></td>
             </tr>
             <tr>
               <th><label for="np-desc">Description (optional)</label></th>
@@ -2774,28 +2919,15 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
           });
           showToast(`Registered prompt ${name}`);
           close();
-          location.hash = `#/prompts/${encodeURIComponent(name)}`;
+          const target = `#/prompts/${encodeURIComponent(name)}`;
+          if (location.hash === target) App.route(); else location.hash = target;
         } catch (err) {
-          $("#np-err").textContent = String(err);
+          $("#np-err").textContent = err.message;
         }
       };
       $("#np-save").addEventListener("click", submit);
       $("#np-name").addEventListener("keydown", e => { if (e.key === "Enter") $("#np-content").focus(); });
       $("#np-content").addEventListener("keydown", e => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey)) submit(); });
-    },
-
-    _registerPrompt(name) {
-      // Legacy localStorage helper kept for renderPromptDetail; with the new
-      // list endpoint we no longer need to track names client-side, but the
-      // helper is harmless and avoids breaking older bookmarks.
-      const stored = localStorage.getItem("litemlflow.knownPrompts");
-      let known = [];
-      try { known = JSON.parse(stored) || []; } catch {}
-      if (!Array.isArray(known)) known = [];
-      if (!known.includes(name)) {
-        known.push(name);
-        localStorage.setItem("litemlflow.knownPrompts", JSON.stringify(known));
-      }
     },
 
     // ── Project management (lmf.project tag) ──────────────────────────────────
@@ -2850,18 +2982,18 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
         const name = $("#np-proj-name").value.trim();
         if (!name) { $("#np-proj-err").textContent = "Project name is required."; return; }
         const ids = $$("input[data-exp-id]:checked", wrap).map(cb => cb.dataset.expId);
+        // A project is a tag on its experiments; without one nothing is stored.
+        if (!ids.length) { $("#np-proj-err").textContent = "Select at least one experiment."; return; }
         try {
           // Set lmf.project tag on each selected experiment.
           for (const id of ids) {
             await this._setExperimentProject(id, name);
           }
-          showToast(ids.length
-            ? `Created project ${name} with ${ids.length} experiment${ids.length === 1 ? "" : "s"}`
-            : `Created project ${name} (no experiments yet — use Move… on a row to add some)`);
+          showToast(`Created project ${name} with ${ids.length} experiment${ids.length === 1 ? "" : "s"}`);
           close();
-          App.renderExperiments();
+          App.route();
         } catch (err) {
-          $("#np-proj-err").textContent = String(err);
+          $("#np-proj-err").textContent = err.message;
         }
       };
       $("#np-proj-save").addEventListener("click", submit);
@@ -2915,9 +3047,9 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
           await this._setExperimentProject(expID, target);
           showToast(target ? `Moved to ${target}` : "Removed from project");
           close();
-          App.renderExperiments();
+          App.route();
         } catch (err) {
-          $("#mv-err").textContent = String(err);
+          $("#mv-err").textContent = err.message;
         }
       });
     },
@@ -2939,100 +3071,80 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
     // ── Prompt detail ────────────────────────────────────────────────────────
     async renderPromptDetail(name) {
       const main = $("#app");
-      this._registerPrompt(name);
+      const api = `/api/v1/prompts/${encodeURIComponent(name)}`;
+      let versions, aliases;
       try {
-        const [promptData, versionsData] = await Promise.all([
-          fetchJSON(`/api/v1/prompts/${encodeURIComponent(name)}`),
-          fetchJSON(`/api/v1/prompts/${encodeURIComponent(name)}/versions`).catch(() => ({ versions: [] })),
-        ]);
-        const versions = versionsData.versions || [];
-
-        // Resolve aliases for "production" and "candidate"
-        const aliases = {};
-        await Promise.all(["production", "candidate"].map(async alias => {
-          try {
-            const d = await fetchJSON(`/api/v1/prompts/${encodeURIComponent(name)}/aliases/${alias}`);
-            aliases[alias] = d.version || null;
-          } catch { aliases[alias] = null; }
-        }));
-
-        const vOpts = versions.map(v => `<option value="${escapeHTML(v.version)}">${escapeHTML(v.version)}</option>`).join("");
-        const aliasBadges = Object.entries(aliases)
-          .filter(([, v]) => v != null)
-          .map(([a, v]) => `<span class="tag">${escapeHTML(a)}→v${escapeHTML(String(v))}</span>`)
-          .join(" ");
-
-        main.innerHTML = `
-          <div class="crumbs"><a href="#/prompts">Prompts</a> / ${escapeHTML(name)}</div>
-          <h1>${escapeHTML(name)}</h1>
-          ${aliasBadges ? `<div class="tag-list" style="margin-bottom:12px">${aliasBadges}</div>` : ""}
-          ${promptData.description ? `<p style="color:var(--fg-muted)">${escapeHTML(promptData.description)}</p>` : ""}
-
-          <h2>Version history (${versions.length})</h2>
-          <div class="card" style="padding:0;margin-bottom:16px">
-            <table>
-              <thead><tr><th>Version</th><th>Created</th><th>Author</th><th>Aliases</th></tr></thead>
-              <tbody>
-                ${versions.map(v => {
-                  const vAliases = Object.entries(aliases).filter(([, vv]) => String(vv) === String(v.version)).map(([a]) => `<span class="tag">${escapeHTML(a)}</span>`).join(" ");
-                  return `<tr>
-                    <td class="mono">v${escapeHTML(String(v.version))}</td>
-                    <td>${formatTime(v.creation_timestamp || v.created_at)}</td>
-                    <td>${escapeHTML(v.user_id || v.author || "—")}</td>
-                    <td>${vAliases || "—"}</td>
-                  </tr>`;
-                }).join("") || `<tr><td colspan="4" class="empty">No versions yet.</td></tr>`}
-              </tbody>
-            </table>
-          </div>
-
-          ${versions.length >= 2 ? `
-          <h2>Diff</h2>
-          <div class="toolbar" style="margin-bottom:8px">
-            <label>Base: <select id="diff-base">${vOpts}</select></label>
-            <label style="margin-left:16px">Compare: <select id="diff-cmp">${vOpts}</select></label>
-            <button id="diff-btn" style="margin-left:8px">Show diff</button>
-          </div>
-          <div id="diff-output" class="card diff-block"></div>
-          ` : ""}`;
-
-        if (versions.length >= 2) {
-          // Pre-select base = first, cmp = second
-          const selBase = $("#diff-base");
-          const selCmp  = $("#diff-cmp");
-          if (versions.length >= 2) {
-            selBase.value = versions[0].version;
-            selCmp.value  = versions[1].version;
-          }
-
-          const showDiff = async () => {
-            const bv = selBase.value, cv = selCmp.value;
-            if (bv === cv) {
-              $("#diff-output").innerHTML = `<div class="empty">Select two different versions.</div>`;
-              return;
-            }
-            try {
-              const [bd, cd] = await Promise.all([
-                fetchJSON(`/api/v1/prompts/${encodeURIComponent(name)}/versions`).then(d => {
-                  const v = (d.versions || []).find(v => String(v.version) === String(bv));
-                  return v ? (v.content || v.template || "") : "";
-                }),
-                fetchJSON(`/api/v1/prompts/${encodeURIComponent(name)}/versions`).then(d => {
-                  const v = (d.versions || []).find(v => String(v.version) === String(cv));
-                  return v ? (v.content || v.template || "") : "";
-                }),
-              ]);
-              $("#diff-output").innerHTML = renderLineDiff(bd, cd);
-            } catch (err) {
-              $("#diff-output").innerHTML = `<div class="empty">Diff error: ${escapeHTML(String(err))}</div>`;
-            }
-          };
-
-          $("#diff-btn").addEventListener("click", showDiff);
-        }
+        const [v, a] = await Promise.all([fetchJSON(`${api}/versions`), fetchJSON(`${api}/aliases`)]);
+        versions = (v.versions || []).sort((x, y) => y.version - x.version);
+        aliases = a.aliases || {};
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load prompt: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="crumbs"><a href="#/prompts">Prompts</a></div><div class="empty">Failed to load prompt: ${errText(err)}</div>`;
+        return;
       }
+      if (!main.isConnected) return;
+      this.title(name);
+      if (!versions.length) {
+        main.innerHTML = `<div class="crumbs"><a href="#/prompts">Prompts</a> / ${escapeHTML(name)}</div><div class="empty card">There is no prompt with this name.</div>`;
+        return;
+      }
+      const byVersion = v => versions.find(x => String(x.version) === String(v));
+      let cur = byVersion(hashQuery().get("v")) || versions[0];
+      let base = null; // version to diff against
+
+      const aliasTags = v => Object.keys(aliases).filter(a => aliases[a] === v).sort().map(a => `<span class="tag">${escapeHTML(a)}</span>`).join(" ");
+
+      main.innerHTML = `
+        <div class="crumbs"><a href="#/prompts">Prompts</a> / ${escapeHTML(name)}</div>
+        <div class="page-head"><h1>${escapeHTML(name)}</h1><button id="pr-new" class="btn-primary">New version</button></div>
+        <div class="prompt-grid">
+          <div class="card table-card"><table>
+            <thead><tr><th>Version</th><th>Created</th></tr></thead><tbody id="pr-versions"></tbody></table></div>
+          <div class="card" id="pr-view"></div>
+        </div>`;
+
+      const paint = () => {
+        $("#pr-versions", main).innerHTML = versions.map((v, i) => `
+          <tr data-row-index="${i}" data-version="${v.version}" class="${v === cur ? "current" : ""}">
+            <td><button class="btn-link" ${v === cur ? 'aria-current="true"' : ""}>v${v.version}</button> ${aliasTags(v.version)}</td>
+            <td class="nowrap">${formatTime(v.created_at)}</td></tr>`).join("");
+        const others = versions.filter(v => v !== cur);
+        $("#pr-view", main).innerHTML = `
+          <div class="toolbar">
+            <h2 class="u-m-0">v${cur.version}</h2>${aliasTags(cur.version)}
+            <span class="spacer"></span>
+            ${others.length ? `<label class="check">Compare with <select id="pr-base"><option value="">—</option>${others.map(v =>
+              `<option value="${v.version}" ${base === v ? "selected" : ""}>v${v.version}</option>`).join("")}</select></label>` : ""}
+            <button id="pr-alias">Set alias…</button>
+            <button id="pr-copy">Copy text</button>
+          </div>
+          ${cur.description || cur.created_by ? `<p class="u-muted-sm">${escapeHTML([cur.description, cur.created_by && "by " + cur.created_by].filter(Boolean).join(" · "))}</p>` : ""}
+          ${base ? `<p class="u-muted-sm">Changes from v${base.version} to v${cur.version}</p><div class="diff-block">${renderLineDiff(base.content || "", cur.content || "")}</div>`
+            : `<pre class="prompt-text">${escapeHTML(cur.content || "")}</pre>`}`;
+
+        $("#pr-copy", main).addEventListener("click", () => copyText(cur.content || "", `v${cur.version} copied`));
+        const sel = $("#pr-base", main);
+        if (sel) sel.addEventListener("change", () => { base = byVersion(sel.value) || null; paint(); });
+        $("#pr-alias", main).addEventListener("click", async () => {
+          const alias = await Modal.prompt({ title: `Point an alias at v${cur.version}`, label: "Alias", placeholder: "production", defaultValue: "production" });
+          if (!alias || !alias.trim()) return;
+          try {
+            await postJSON(`${api}/aliases`, { alias: alias.trim(), version: cur.version });
+            aliases[alias.trim()] = cur.version;
+            showToast(`${alias.trim()} → v${cur.version}`);
+            if (main.isConnected) paint();
+          } catch (err) { showError("Could not set the alias", err); }
+        });
+      };
+      $("#pr-versions", main).addEventListener("click", ev => {
+        const row = ev.target.closest("tr[data-version]");
+        if (!row) return;
+        cur = byVersion(row.dataset.version);
+        if (base === cur) base = null;
+        history.replaceState(null, "", `#/prompts/${encodeURIComponent(name)}?v=${cur.version}`);
+        paint();
+      });
+      $("#pr-new", main).addEventListener("click", () => this._showPromptCreateModal(name, cur.content));
+      paint();
     },
 
     // ── Workspaces list ──────────────────────────────────────────────────────
@@ -3070,7 +3182,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
           <div class="toolbar">
             <h1 style="margin:0">Workspaces</h1>
           </div>
-          <div class="card" style="padding:0">
+          <div class="card table-card">
             <table>
               <thead>
                 <tr><th>ID</th><th>Name</th><th>Description</th><th>Created</th><th>Actions</th></tr>
@@ -3079,7 +3191,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
             </table>
           </div>`;
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load workspaces: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed to load workspaces: ${errText(err)}</div>`;
       }
     },
 
@@ -3095,8 +3207,8 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
         const members = membersData.members || [];
         this._renderWorkspaceMembersPage(main, wsID, ws, members);
       } catch (err) {
-        const status = String(err);
-        if (status.includes("403")) {
+        const status = err.message;
+        if (err.status === 403) {
           main.innerHTML = `
             <div class="crumbs"><a href="#/workspaces">Workspaces</a> / ${escapeHTML(wsID)} / Members</div>
             <div class="empty card" style="margin-top:24px">
@@ -3130,7 +3242,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
         <h1>${escapeHTML(ws.name || wsID)} — Members</h1>
         ${ws.description ? `<p style="color:var(--fg-muted);margin:-8px 0 16px">${escapeHTML(ws.description)}</p>` : ""}
 
-        <div class="card" style="padding:0;margin-bottom:20px">
+        <div class="card table-card" style="margin-bottom:20px">
           <table>
             <thead><tr><th>User ID</th><th>Role</th><th>Actions</th></tr></thead>
             <tbody id="members-tbody">
@@ -3162,7 +3274,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
               body: JSON.stringify({ role }),
             });
           } catch (err) {
-            alert(`Failed to update role: ${err}`);
+            showError("Failed to update role", err);
             // Reload to restore correct state
             this.renderWorkspaceMembers(wsID);
           }
@@ -3192,7 +3304,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
               tbody.innerHTML = `<tr><td colspan="3" class="empty">No members yet.</td></tr>`;
             }
           } catch (err) {
-            alert(`Failed to remove member: ${err}`);
+            showError("Failed to remove member", err);
           }
         });
       });
@@ -3224,10 +3336,10 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
           this.renderWorkspaceMembers(wsID);
         } catch (err) {
           msg.style.color = "var(--error)";
-          if (String(err).includes("403")) {
+          if (err.status === 403) {
             msg.textContent = "You must be admin to add members.";
           } else {
-            msg.textContent = `Failed: ${err}`;
+            msg.textContent = `Failed: ${err.message}`;
           }
         }
       };
@@ -3242,7 +3354,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
       const ALL_EVENTS = ["run_started", "run_finished", "run_failed", "run_killed"];
 
       const load = async () => {
-        const data = await fetchJSON("/api/v1/webhooks").catch(() => ({ webhooks: [] }));
+        const data = await fetchJSON("/api/v1/webhooks");
         return data.webhooks || [];
       };
       const loadEchoLog = async () => {
@@ -3253,7 +3365,14 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
       };
 
       const renderPage = async () => {
-        const [webhooks, echoEntries] = await Promise.all([load(), loadEchoLog()]);
+        let webhooks, echoEntries;
+        try {
+          [webhooks, echoEntries] = await Promise.all([load(), loadEchoLog()]);
+        } catch (err) {
+          main.innerHTML = `<div class="empty">Failed to load webhooks: ${errText(err)}</div>`;
+          return;
+        }
+        if (!main.isConnected) return;
         const hasEcho = webhooks.some(w => (w.url || "").startsWith("lmf://echo"));
 
         const rows = webhooks.map((wh, i) => {
@@ -3311,7 +3430,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
             Use <code>lmf://echo</code> as the URL to record deliveries in-process for testing.
           </p>
 
-          <div class="card" style="padding:0;margin-bottom:20px">
+          <div class="card table-card" style="margin-bottom:20px">
             <table>
               <thead>
                 <tr>
@@ -3394,6 +3513,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
           });
           $("#wh-form-err").textContent = "";
           $("#wh-form-panel").style.display = "";
+          $("#wh-form-panel").scrollIntoView({ block: "nearest" });
           $("#wh-name").focus();
         };
 
@@ -3436,7 +3556,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
             hideForm();
             renderPage();
           } catch (err) {
-            $("#wh-form-err").textContent = `Error: ${err}`;
+            $("#wh-form-err").textContent = err.message;
           }
         };
 
@@ -3467,7 +3587,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
               showToast("Demo webhook created and a test event fired.");
               renderPage();
             } catch (err) {
-              alert(`Failed: ${err}`);
+              showError("Failed", err);
               demoBtn.disabled = false;
               demoBtn.textContent = "+ Try the demo (echo)";
             }
@@ -3487,7 +3607,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
               if (label) label.textContent = cb.checked ? "on" : "off";
             } catch (err) {
               cb.checked = !cb.checked;  // revert
-              alert(`Failed to update: ${err}`);
+              showError("Failed to update", err);
             }
           });
         });
@@ -3540,7 +3660,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
               await fetchOK(`/api/v1/webhooks/${id}`, { method: "DELETE" });
               renderPage();
             } catch (err) {
-              alert(`Failed: ${err}`);
+              showError("Failed", err);
             }
           });
         });
@@ -3555,9 +3675,10 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
       main.innerHTML = `<div class="loading">Loading datasets…</div>`;
       try {
         const data = await fetchJSON("/api/v1/datasets");
+        if (!main.isConnected) return;
         const items = data.datasets || [];
         const rows = items.map(d => `
-          <tr data-row-index="${escapeHTML(d.name)}" data-ds-name="${escapeHTML(d.name)}">
+          <tr data-row-index data-ds-name="${escapeHTML(d.name)}">
             <td><a href="#/datasets/${encodeURIComponent(d.name)}">${escapeHTML(d.name)}</a></td>
             <td class="mono">v${d.version}</td>
             <td class="numeric mono">${formatBytes(d.size_bytes)}</td>
@@ -3574,7 +3695,7 @@ c.create_prompt("rag.system", "You are a helpful assistant.", description="seed 
             Versioned, content-addressed. Re-uploading the same bytes under any name reuses the existing physical file. Each version has explicit lineage to its parents — useful for tracking joins, splits, and cleaning steps.
           </p>
           ${items.length ? `
-          <div class="card" style="padding:0">
+          <div class="card table-card">
             <table>
               <thead><tr><th>Name</th><th>Latest</th><th>Size</th><th>Hash</th><th>Created</th><th>Description</th></tr></thead>
               <tbody>${rows}</tbody>
@@ -3597,7 +3718,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
           });
         });
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed to load: ${errText(err)}</div>`;
       }
     },
 
@@ -3613,6 +3734,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
             <div class="empty card">No versions for this dataset (it may have been deleted).</div>`;
           return;
         }
+        this.title(name);
         const latest = versions[0];
 
         // Lineage of the latest version (newer versions on top of the table).
@@ -3621,8 +3743,9 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
           lineage = await fetchJSON(`/api/v1/datasets/${encodeURIComponent(name)}/versions/${latest.version}/lineage`);
         } catch { /* tolerate */ }
 
+        if (!main.isConnected) return;
         const rows = versions.map(v => `
-          <tr data-row-index="${v.version}">
+          <tr>
             <td class="mono">v${v.version}</td>
             <td><span class="status-pill status-${v.lifecycle_stage === "active" ? "FINISHED" : "KILLED"}">${escapeHTML(v.lifecycle_stage)}</span></td>
             <td class="numeric mono">${formatBytes(v.size_bytes)}</td>
@@ -3657,7 +3780,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
             <span style="color:var(--fg-muted);font-size:13px">${versions.length} version${versions.length === 1 ? "" : "s"}</span>
             <button id="ds-upload-new-version" class="btn-primary">+ New version</button>
           </div>
-          <div class="card" style="padding:0;margin-bottom:18px">
+          <div class="card table-card" style="margin-bottom:18px">
             <table>
               <thead><tr><th>Version</th><th>Status</th><th>Size</th><th>Hash</th><th>Created</th><th>Description</th><th>Actions</th></tr></thead>
               <tbody>${rows}</tbody>
@@ -3677,13 +3800,13 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
           try {
             await fetchOK(`/api/v1/datasets/${encodeURIComponent(name)}/versions/${v}`, { method: "DELETE" });
             showToast(`Deleted ${name} v${v}`);
-            App.renderDatasetDetail(name);
+            App.route();
           } catch (err) {
-            alert(`Delete failed: ${err}`);
+            showError("Delete failed", err);
           }
         }));
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed to load: ${errText(err)}</div>`;
       }
     },
 
@@ -3724,8 +3847,9 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
       document.body.appendChild(wrap);
       $("#du-name").focus();
       const close = () => wrap.remove();
-      wrap.addEventListener("click", e => { if (e.target === wrap) close(); });
-      $("#du-cancel").addEventListener("click", close);
+      const cancel = () => { if (wrap._dismiss) wrap._dismiss(); else close(); };
+      wrap.addEventListener("click", e => { if (e.target === wrap) cancel(); });
+      $("#du-cancel").addEventListener("click", cancel);
 
       $("#du-save").addEventListener("click", async () => {
         const name = $("#du-name").value.trim();
@@ -3745,10 +3869,15 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
 
         const xhr = new XMLHttpRequest();
         xhr.open("POST", `/api/v1/datasets/${encodeURIComponent(name)}/versions`, true);
+        const fail = msg => {
+          $("#du-err", wrap).textContent = msg;
+          $("#du-progress", wrap).textContent = "";
+          $("#du-save", wrap).disabled = false; // let the user correct and retry
+        };
         xhr.upload.addEventListener("progress", (e) => {
           if (e.lengthComputable) {
             const pct = ((e.loaded / e.total) * 100).toFixed(1);
-            $("#du-progress").textContent = `Uploading… ${pct}% (${formatBytes(e.loaded)} / ${formatBytes(e.total)})`;
+            $("#du-progress", wrap).textContent = `Uploading… ${pct}% (${formatBytes(e.loaded)} / ${formatBytes(e.total)})`;
           }
         });
         xhr.onload = () => {
@@ -3757,23 +3886,26 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
               const r = JSON.parse(xhr.responseText);
               showToast(`Uploaded ${name} v${r.version} (${formatBytes(r.size_bytes)})`);
               close();
-              location.hash = `#/datasets/${encodeURIComponent(name)}`;
-              App.renderDatasetDetail(name);
+              const target = `#/datasets/${encodeURIComponent(name)}`;
+              if (location.hash === target) App.route(); else location.hash = target;
             } catch {
               showToast("Uploaded.");
               close();
-              App.renderDatasetsIndex();
+              App.route();
             }
           } else {
             try {
               const err = JSON.parse(xhr.responseText);
-              $("#du-err").textContent = err.message || `HTTP ${xhr.status}`;
+              fail(err.message || `HTTP ${xhr.status}`);
             } catch {
-              $("#du-err").textContent = `HTTP ${xhr.status}`;
+              fail(`HTTP ${xhr.status}`);
             }
           }
         };
-        xhr.onerror = () => { $("#du-err").textContent = "Network error."; };
+        xhr.onerror = () => fail("Network error.");
+        // Closing the dialog cancels the upload.
+        wrap._dismiss = () => { xhr.abort(); wrap.remove(); };
+        $("#du-err").textContent = "";
         $("#du-save").disabled = true;
         xhr.send(fd);
       });
@@ -3785,8 +3917,9 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
       let data;
       try {
         data = await fetchJSON("/api/v1/federate/peers");
+        if (!main.isConnected) return;
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load peers: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed to load peers: ${errText(err)}</div>`;
         return;
       }
       const peers = data.peers || [];
@@ -3814,7 +3947,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
           into the same form on the remote.
         </p>
         ${peers.length ? `
-        <div class="card u-pad-0">
+        <div class="card table-card">
           <table>
             <thead><tr><th>Name</th><th>URL</th><th>Status</th><th>Last seen</th><th>Last error</th><th>Actions</th></tr></thead>
             <tbody>${rows}</tbody>
@@ -3833,9 +3966,9 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
         try {
           const r = await fetchJSON(`/api/v1/federate/peers/${id}/echo`, { method: "POST", body: "{}" });
           showToast(r.status === "connected" ? `Connected: ${id}` : `Echo: ${r.error || r.status}`);
-          App.renderFederation();
+          App.route();
         } catch (err) {
-          alert(`Echo failed: ${err}`);
+          showError("Echo failed", err);
           b.disabled = false;
           b.textContent = "Echo";
         }
@@ -3850,9 +3983,9 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
         try {
           await fetchOK(`/api/v1/federate/peers/${id}`, { method: "DELETE" });
           showToast("Peer removed.");
-          App.renderFederation();
+          App.route();
         } catch (err) {
-          alert(`Delete failed: ${err}`);
+          showError("Delete failed", err);
         }
       }));
     },
@@ -3912,18 +4045,17 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
           // affordance so the operator can paste it into the remote.
           close();
           if (!secret && resp.secret) {
-            await Modal.confirm({
-              title: "Peer created — copy this secret",
-              message: `Paste this 64-char HMAC secret into the same form on ${resp.peer.name}'s server. It is shown ONLY ONCE.\n\n${resp.secret}`,
-              primaryLabel: "I copied it",
+            await Modal.secret({
+              title: "Peer added — copy the secret now",
+              message: `Paste it into the same form on ${resp.peer.name}. It is not shown again.`,
+              secret: resp.secret,
             });
-            try { await navigator.clipboard.writeText(resp.secret); showToast("Secret copied to clipboard."); } catch {}
           } else {
             showToast(`Peer ${resp.peer.name} added.`);
           }
-          App.renderFederation();
+          App.route();
         } catch (err) {
-          $("#ap-err").textContent = String(err);
+          $("#ap-err").textContent = err.message;
         }
       });
     },
@@ -3933,13 +4065,14 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
       const main = $("#app");
       try {
         const projectsRes = await fetchJSON("/api/v1/projects");
+        if (!main.isConnected) return;
         const projects = (projectsRes.projects || []).filter(p => p.name !== "");
         if (projects.length === 0) {
           main.innerHTML = `
             <h1>Dashboards</h1>
             <div class="empty card">
               <p>No projects yet. Create one from the <a href="#/experiments">Experiments</a> page
-              with the <strong>+ New project</strong> button. Each project gets its own dashboard
+              with the <strong>New project</strong> button. Each project gets its own dashboard
               for trend charts, leaderboards, and widget pinning.</p>
             </div>`;
           return;
@@ -3954,7 +4087,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
           <p style="color:var(--fg-muted)">Pick a project to open its dashboard. Each dashboard is a board of metric-trend, leaderboard, and stat widgets.</p>
           <div class="dashboard-grid">${cards}</div>`;
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed to load: ${errText(err)}</div>`;
       }
     },
 
@@ -3966,9 +4099,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
       try {
         dashboard = await fetchJSON(`/api/v1/dashboards/${encodeURIComponent(project)}`);
         // Find experiments with lmf.project == project.
-        const expRes = await fetchJSON("/api/2.0/mlflow/experiments/search?max_results=1000");
-        expList = (expRes.experiments || []).filter(e =>
-          e.lifecycle_stage === "active" &&
+        expList = (await fetchExperiments()).filter(e =>
           (e.tags || []).some(t => t.key === "lmf.project" && t.value === project)
         );
         // Pull recent runs for each.
@@ -3980,9 +4111,11 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
         ));
         expList.forEach((e, i) => { runsByExp[e.experiment_id] = runs[i]; });
       } catch (err) {
-        main.innerHTML = `<div class="empty">Failed to load dashboard: ${escapeHTML(String(err))}</div>`;
+        main.innerHTML = `<div class="empty">Failed to load dashboard: ${errText(err)}</div>`;
         return;
       }
+      if (!main.isConnected) return;
+      this.title(project);
 
       const allRuns = Object.values(runsByExp).flat();
       let widgets;
@@ -3991,6 +4124,8 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
 
       const allMetricKeys = [...new Set(allRuns.flatMap(r => (r.data?.metrics || []).map(m => m.key)))].sort();
       const allParamKeys  = [...new Set(allRuns.flatMap(r => (r.data?.params  || []).map(p => p.key)))].sort();
+
+      const trends = {}; // metric → points, drawn once the widgets are in the DOM
 
       const renderWidgetBody = (w) => {
         switch (w.type) {
@@ -4020,8 +4155,8 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
             candidates.sort((a, b) => dir === "min" ? a.v - b.v : b.v - a.v);
             const best = candidates[0];
             return `
-              <div class="widget-big-num">${best.v.toPrecision(5)}</div>
-              <div class="widget-subtitle">best ${escapeHTML(dir)}imum of <code>${escapeHTML(metric)}</code></div>
+              <div class="widget-big-num">${formatNum(best.v)}</div>
+              <div class="widget-subtitle">${dir === "min" ? "lowest" : "highest"} <code>${escapeHTML(metric)}</code></div>
               <div class="widget-row">
                 <a href="#/experiments/${best.r.info.experiment_id}/runs/${best.r.info.run_id}">${escapeHTML(best.r.info.run_name || best.r.info.run_id.slice(0,8))}</a>
                 <span class="mono">${best.r.info.status}</span>
@@ -4045,7 +4180,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
             return top.map(({ r, v }) => `
               <div class="widget-row">
                 <a href="#/experiments/${r.info.experiment_id}/runs/${r.info.run_id}">${escapeHTML(r.info.run_name || r.info.run_id.slice(0,8))}</a>
-                <span class="mono">${v.toPrecision(4)}</span>
+                <span class="mono">${formatNum(v)}</span>
               </div>`).join("");
           }
           case "metric_trend": {
@@ -4053,35 +4188,15 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
             const points = allRuns
               .map(r => {
                 const m = (r.data?.metrics || []).find(x => x.key === metric);
-                return m ? { x: r.info.start_time, y: m.value, name: r.info.run_name || r.info.run_id.slice(0, 8), id: r.info.run_id, expID: r.info.experiment_id } : null;
+                return m ? { step: 0, timestamp: r.info.start_time, value: m.value, run: r.info.run_name || r.info.run_id.slice(0, 8) } : null;
               })
-              .filter(Boolean)
-              .sort((a, b) => a.x - b.x);
+              .filter(Boolean);
+            trends[metric] = points;
             if (points.length === 0) {
               return `<div class="widget-row" style="color:var(--fg-muted)">No runs with metric <code>${escapeHTML(metric)}</code>.</div>`;
             }
-            const w0 = 280, h0 = 100, pad = 8;
-            const xs = points.map(p => p.x), ys = points.map(p => p.y);
-            // Filter NaN/Infinity defensively — log_metric is float so a
-            // bad row from a custom client could otherwise blow up the SVG.
-            const finiteYs = ys.filter(Number.isFinite);
-            if (finiteYs.length === 0) {
-              return `<div class="widget-row" style="color:var(--fg-muted)">All values are non-finite.</div>`;
-            }
-            const xMin = Math.min(...xs), xMax = Math.max(...xs);
-            const yMin = Math.min(...finiteYs), yMax = Math.max(...finiteYs);
-            const xSpan = Math.max(1, xMax - xMin);
-            const ySpan = Math.max(1e-9, yMax - yMin);
-            const sx = x => pad + ((x - xMin) / xSpan) * (w0 - 2 * pad);
-            const sy = y => h0 - pad - ((y - yMin) / ySpan) * (h0 - 2 * pad);
-            const path = points.map((p, i) => `${i === 0 ? "M" : "L"}${sx(p.x).toFixed(1)},${sy(p.y).toFixed(1)}`).join(" ");
-            const circles = points.map(p => `<circle cx="${sx(p.x).toFixed(1)}" cy="${sy(p.y).toFixed(1)}" r="2" fill="var(--accent)"/>`).join("");
-            return `
-              <svg viewBox="0 0 ${w0} ${h0}" style="width:100%;height:${h0}px">
-                <path d="${path}" stroke="var(--accent)" stroke-width="1.5" fill="none"/>
-                ${circles}
-              </svg>
-              <div class="widget-subtitle">${points.length} runs · range ${yMin.toPrecision(3)} → ${yMax.toPrecision(3)}</div>`;
+            return `<div class="widget-trend" data-metric="${escapeHTML(metric)}"></div>
+              <div class="widget-subtitle">${points.length} run${points.length === 1 ? "" : "s"} by start time</div>`;
           }
           default:
             return `<div class="widget-row" style="color:var(--fg-muted)">Unknown widget type: ${escapeHTML(w.type)}</div>`;
@@ -4106,7 +4221,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
           <div class="toolbar">
             <h1 style="margin:0">${escapeHTML(project)}</h1>
             <span style="color:var(--fg-muted);font-size:13px">
-              ${expList.length} experiment${expList.length === 1 ? "" : "s"} · ${allRuns.length} run${allRuns.length === 1 ? "" : "s"}
+              ${expList.length} experiment${expList.length === 1 ? "" : "s"} · ${allRuns.length} run${allRuns.length === 1 ? "" : "s"}${Object.values(runsByExp).some(r => r.length >= 100) ? " (latest 100 per experiment)" : ""}
             </span>
             <button id="dash-edit-btn">${editMode ? "Done" : "Edit"}</button>
             ${editMode ? `<button id="dash-add-btn" class="btn-primary">+ Add widget</button>` : ""}
@@ -4116,10 +4231,20 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
               <p>This project has no widgets yet. Click <strong>Edit → + Add widget</strong> to pin a metric chart, leaderboard, or run-count tile.</p>
             </div>` : `<div class="dashboard-grid">${cards}</div>`}`;
 
+        $$(".widget-trend", main).forEach(box => {
+          const pts = trends[box.dataset.metric];
+          const names = new Map(pts.map(p => [p.timestamp + "|" + p.value, p.run]));
+          window.LMFCharts.line(box, {
+            title: box.dataset.metric, xMode: "time", height: 140, markers: pts.length < 40,
+            series: [{ name: box.dataset.metric, points: pts }],
+            pointLabel: p => names.get(p.ts + "|" + p.v) || "",
+          });
+        });
+
         $("#dash-edit-btn").addEventListener("click", () => {
           if (editMode) {
-            // Save and exit edit mode.
-            saveWidgets().then(() => { editMode = false; renderBoard(); });
+            // Leave edit mode only once the layout is really stored.
+            saveWidgets().then(ok => { if (ok && main.isConnected) { editMode = false; renderBoard(); } });
           } else {
             editMode = true;
             renderBoard();
@@ -4199,8 +4324,9 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
             body: JSON.stringify({ widgets }),
           });
           showToast("Dashboard saved");
+          return true;
         } catch (err) {
-          alert(`Failed to save: ${err}`);
+          showError("Failed to save", err);
         }
       };
 
@@ -4317,8 +4443,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
       // Fetch experiments (for the experiment-id picker) + project tags.
       let experiments = [];
       try {
-        const data = await fetchJSON("/api/2.0/mlflow/experiments/search?max_results=500");
-        experiments = (data.experiments || []).filter(e => e.lifecycle_stage === "active");
+        experiments = await fetchExperiments();
       } catch {}
 
       // Pull a sample of metric/param/tag keys via a probe run from each
@@ -4332,6 +4457,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
           }).then(r => r.runs || []).catch(() => [])
         )
       );
+      if (!main.isConnected) return;
       const allRuns = sampleRuns.flat();
       const metricKeys = [...new Set(allRuns.flatMap(r => (r.data?.metrics || []).map(m => m.key)))].sort();
       const paramKeys  = [...new Set(allRuns.flatMap(r => (r.data?.params  || []).map(p => p.key)))].sort();
@@ -4361,7 +4487,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
         <div class="toolbar" style="align-items:flex-end;flex-wrap:wrap;gap:12px">
           <label class="aq-field">
             <span>Metric</span>
-            <input list="aq-metric-list" id="aq-metric" placeholder="e.g. eval/f1" value="${escapeHTML(query.metric || "")}" />
+            <input type="text" list="aq-metric-list" id="aq-metric" placeholder="e.g. eval/f1" value="${escapeHTML(query.metric || "")}" />
             <datalist id="aq-metric-list">${metricOpts}</datalist>
           </label>
           <label class="aq-field">
@@ -4382,15 +4508,11 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
               ${windowPresets.map(w => `<option value="${w.value}"${(query._window === w.value || (w.value === 0 && !query._window)) ? " selected" : ""}>${escapeHTML(w.label)}</option>`).join("")}
             </select>
           </label>
-          <label class="aq-field">
-            <span>Status</span>
-            <select id="aq-status" multiple size="1" style="min-width:140px">
-              <option value="FINISHED"${(query.where.status||[]).includes("FINISHED") ? " selected" : ""}>FINISHED</option>
-              <option value="FAILED"${(query.where.status||[]).includes("FAILED") ? " selected" : ""}>FAILED</option>
-              <option value="RUNNING"${(query.where.status||[]).includes("RUNNING") ? " selected" : ""}>RUNNING</option>
-              <option value="KILLED"${(query.where.status||[]).includes("KILLED") ? " selected" : ""}>KILLED</option>
-            </select>
-          </label>
+          <div class="aq-field" role="group" aria-label="Status">
+            <span>Status (none = any)</span>
+            <div class="aq-checks">${["FINISHED", "FAILED", "RUNNING", "KILLED"].map(st =>
+              `<label class="check"><input type="checkbox" class="aq-status" value="${st}" ${((query.where || {}).status || []).includes(st) ? "checked" : ""}/> ${st.toLowerCase()}</label>`).join("")}</div>
+          </div>
           <label class="aq-field">
             <span>Order</span>
             <select id="aq-order">
@@ -4422,7 +4544,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
         const rows = (result.rows || []).map(r => `
           <tr>
             <td>${r.group != null && r.group !== "" ? escapeHTML(String(r.group)) : `<span style="color:var(--fg-muted)">— total —</span>`}</td>
-            <td class="numeric mono">${r.agg_value.toPrecision(5)}</td>
+            <td class="numeric mono">${formatNum(r.agg_value)}</td>
             <td class="numeric">${r.run_count}</td>
             <td>${r.best_run_id ? `<a href="#/experiments/${r.best_experiment_id}/runs/${r.best_run_id}">${escapeHTML(r.best_run_name || r.best_run_id.slice(0,8))}</a>` : "—"}</td>
           </tr>`).join("");
@@ -4432,31 +4554,28 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
       const renderResultChart = (result) => {
         const rows = (result.rows || []).filter(r => r.group != null && r.group !== "");
         if (rows.length < 2) return "";
-        const w0 = 720, h0 = 200, padL = 80, padR = 12, padT = 12, padB = 36;
-        const innerH = h0 - padT - padB;
-        const innerW = w0 - padL - padR;
-        const vals = rows.map(r => r.agg_value);
-        const vMax = Math.max(...vals, 0);
-        const vMin = Math.min(...vals, 0);
-        const vSpan = Math.max(1e-9, vMax - vMin);
-        const barW = Math.max(8, innerW / rows.length - 6);
-        const bars = rows.map((r, i) => {
-          const x = padL + i * (innerW / rows.length) + 3;
-          const yTop = padT + (1 - (r.agg_value - vMin) / vSpan) * innerH;
-          const barH = innerH - (yTop - padT);
-          return `
-            <rect x="${x.toFixed(1)}" y="${yTop.toFixed(1)}" width="${barW.toFixed(1)}" height="${Math.max(2, barH).toFixed(1)}" fill="var(--accent)" opacity="0.85" />
-            <text x="${(x + barW / 2).toFixed(1)}" y="${h0 - padB + 14}" text-anchor="middle" fill="var(--fg-muted)" font-size="10">${escapeHTML(String(r.group).slice(0, 14))}</text>
-            <text x="${(x + barW / 2).toFixed(1)}" y="${(yTop - 3).toFixed(1)}" text-anchor="middle" fill="var(--fg)" font-size="10">${r.agg_value.toPrecision(3)}</text>`;
-        }).join("");
+        // Horizontal bars around a shared zero line: long group names stay
+        // readable and negative values point the other way.
+        const MAX = 30;
+        const shown = rows.slice(0, MAX);
+        const hi = Math.max(0, ...shown.map(r => r.agg_value));
+        const lo = Math.min(0, ...shown.map(r => r.agg_value));
+        const span = hi - lo || 1;
+        const zero = (-lo / span) * 100;
         return `
-          <h3 style="margin-bottom:6px">Distribution</h3>
-          <svg viewBox="0 0 ${w0} ${h0}" style="width:100%;height:auto;max-height:240px;background:var(--bg-card);border:1px solid var(--border);border-radius:8px;padding:8px">
-            <line x1="${padL}" y1="${padT + innerH}" x2="${w0 - padR}" y2="${padT + innerH}" stroke="var(--border)" />
-            <text x="${padL - 4}" y="${padT + 4}" text-anchor="end" fill="var(--fg-muted)" font-size="10">${vMax.toPrecision(3)}</text>
-            <text x="${padL - 4}" y="${padT + innerH}" text-anchor="end" fill="var(--fg-muted)" font-size="10">${vMin.toPrecision(3)}</text>
-            ${bars}
-          </svg>`;
+          <div class="card hbars">
+            ${shown.map(r => {
+              const w = (Math.abs(r.agg_value) / span) * 100;
+              const neg = r.agg_value < 0;
+              return `
+              <div class="hbar" title="${escapeHTML(String(r.group))}: ${r.agg_value} (${r.run_count} run${r.run_count === 1 ? "" : "s"})">
+                <span class="hbar-label">${escapeHTML(String(r.group))}</span>
+                <span class="hbar-track"><i class="${neg ? "neg" : ""}" style="left:${(neg ? zero - w : zero).toFixed(2)}%;width:${w.toFixed(2)}%"></i></span>
+                <span class="hbar-value">${formatNum(r.agg_value)}</span>
+              </div>`;
+            }).join("")}
+            ${rows.length > MAX ? `<div class="u-muted-xs">First ${MAX} of ${rows.length} groups; the table below has all of them.</div>` : ""}
+          </div>`;
       };
 
       const renderResults = (result) => {
@@ -4477,8 +4596,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
       };
 
       const collectQuery = () => {
-        const statusEl = $("#aq-status");
-        const selected = Array.from(statusEl.options).filter(o => o.selected).map(o => o.value);
+        const selected = $$(".aq-status:checked", main).map(cb => cb.value);
         const win = parseInt($("#aq-window").value, 10) || 0;
         return {
           metric: $("#aq-metric").value.trim(),
@@ -4496,12 +4614,13 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
       };
 
       const runQuery = async () => {
+        const out = $("#aq-results", main);
         const q = collectQuery();
         if (!q.metric) {
-          $("#aq-results").innerHTML = `<div class="empty">Enter a metric key (e.g. <code>eval/f1</code>, <code>loss</code>) and run.</div>`;
+          out.innerHTML = `<div class="empty">Enter a metric key (e.g. <code>eval/f1</code>, <code>loss</code>) and run.</div>`;
           return;
         }
-        $("#aq-results").innerHTML = `<div class="loading">Running query…</div>`;
+        out.innerHTML = `<div class="loading">Running query…</div>`;
         const body = { ...q };
         delete body._window;
         body.where = { ...body.where };
@@ -4514,28 +4633,28 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
           });
           query = q;
           saveJSON(wsKey, query);
-          $("#aq-results").innerHTML = renderResults(result);
+          out.innerHTML = renderResults(result);
         } catch (err) {
-          $("#aq-results").innerHTML = `<div class="empty">Query failed: ${escapeHTML(String(err))}</div>`;
+          out.innerHTML = `<div class="empty">Query failed: ${errText(err)}</div>`;
         }
       };
 
       main.innerHTML = `
         <div class="toolbar">
           <h1 style="margin:0">Analytics</h1>
-          <span style="color:var(--fg-muted);font-size:13px">Cross-experiment OLAP — find best runs, group by params/tags, filter by status & time.</span>
+          <span style="color:var(--fg-muted);font-size:13px">Best, worst or average of a metric across all experiments, grouped by a param or tag.</span>
         </div>
         ${buildToolbar()}
         ${buildSavedList()}
         <div id="aq-results" style="margin-top:14px">
-          <div class="empty">Configure a query above, then <strong>Run query</strong>. Results render as a table + bar chart for grouped queries.</div>
+          <div class="empty">Enter a metric and press <strong>Run query</strong>.</div>
         </div>`;
 
       // Wire main run button
       $("#aq-run").addEventListener("click", runQuery);
       $("#aq-clear").addEventListener("click", () => {
         localStorage.removeItem(wsKey);
-        App.renderAnalytics();
+        App.route();
       });
       $("#aq-save").addEventListener("click", async () => {
         const name = await Modal.prompt({
@@ -4547,7 +4666,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
         const q = collectQuery();
         savedQueries.push({ name, query: q });
         saveJSON(savedKey, savedQueries);
-        App.renderAnalytics();
+        App.route();
       });
 
       // Saved-query buttons
@@ -4557,14 +4676,14 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
         if (!q) return;
         query = q;
         saveJSON(wsKey, query);
-        App.renderAnalytics();
+        App.route();
       }));
       $$(".saved-q-rm", main).forEach(b => b.addEventListener("click", (e) => {
         e.stopPropagation();
         const idx = parseInt(b.dataset.savedIdx, 10);
         savedQueries.splice(idx, 1);
         saveJSON(savedKey, savedQueries);
-        App.renderAnalytics();
+        App.route();
       }));
 
       // Auto-run if we have a stored query with a metric.
@@ -4583,7 +4702,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
             <li>Storage: SQLite (WAL) + filesystem artifacts</li>
             <li>API: <code>/api/2.0/mlflow/*</code> compat + <code>/api/v1/*</code> native</li>
             <li>License: Apache 2.0</li>
-            <li>Source: see <code>NOTICE</code></li>
+            <li>Version: <code>${escapeHTML(Features._cache._version)}</code></li>
           </ul>
           <h2 style="margin-top:16px">Keyboard shortcuts</h2>
           <p>Press <kbd>?</kbd> to see all shortcuts, or <kbd>⌘K</kbd>/<kbd>Ctrl+K</kbd> to open the command palette.</p>
@@ -4593,14 +4712,39 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
 
   // ─── File size formatter ──────────────────────────────────────────────────────
   function formatBytes(n) {
-    if (n == null || isNaN(n)) return "?B";
-    if (n < 1024) return n + "B";
-    if (n < 1048576) return (n / 1024).toFixed(1) + "KB";
-    return (n / 1048576).toFixed(1) + "MB";
+    if (n == null || isNaN(n)) return "—";
+    if (n < 1024) return n + " B";
+    if (n < 1048576) return (n / 1024).toFixed(1) + " KB";
+    if (n < 1073741824) return (n / 1048576).toFixed(1) + " MB";
+    return (n / 1073741824).toFixed(2) + " GB";
+  }
+
+  // One row per run: attributes, then every param and metric seen.
+  function runsToCSV(runs) {
+    const keys = kind => [...new Set(runs.flatMap(r => (r.data[kind] || []).map(x => x.key)))].sort();
+    const params = keys("params"), metrics = keys("metrics");
+    const field = v => {
+      let t = v == null ? "" : String(v);
+      // Spreadsheets run cells that start like a formula; numbers stay as is.
+      if (/^[=+\-@\t\r]/.test(t) && !Number.isFinite(Number(t))) t = "'" + t;
+      return /[",\r\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t;
+    };
+    const iso = ms => (ms ? new Date(ms).toISOString() : "");
+    const rows = [["run_id", "name", "status", "start_time", "end_time", "duration_ms",
+      ...params.map(k => "params." + k), ...metrics.map(k => "metrics." + k)]];
+    runs.forEach(r => {
+      const p = new Map((r.data.params || []).map(x => [x.key, x.value]));
+      const m = new Map((r.data.metrics || []).map(x => [x.key, x.value]));
+      const i = r.info;
+      rows.push([i.run_id, i.run_name, i.status, iso(i.start_time), iso(i.end_time),
+        i.end_time ? i.end_time - i.start_time : "", ...params.map(k => p.get(k)), ...metrics.map(k => m.get(k))]);
+    });
+    return rows.map(r => r.map(field).join(",")).join("\r\n") + "\r\n";
   }
 
   // ─── CSV table preview (first 10 rows + header) ───────────────────────────────
-  function renderCSVPreview(text) {
+  function renderCSVPreview(text, partial) {
+    if (partial) text = text.slice(0, text.lastIndexOf("\n") + 1) || text; // drop the cut row
     const lines = text.split(/\r?\n/).filter(l => l.trim() !== "");
     const rows = lines.slice(0, 11); // header + 10 data rows
     if (!rows.length) return `<span style="color:var(--fg-muted);font-size:11px">Empty CSV.</span>`;
@@ -4632,7 +4776,7 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
       const tds = header.map((_, i) => `<td class="mono">${escapeHTML(cols[i] || "")}</td>`).join("");
       return `<tr>${tds}</tr>`;
     }).join("");
-    const truncNote = lines.length > 11 ? `<p style="font-size:11px;color:var(--fg-muted);margin:4px 0 0">Showing first 10 rows of ${lines.length - 1} total.</p>` : "";
+    const truncNote = lines.length > 11 ? `<p style="font-size:11px;color:var(--fg-muted);margin:4px 0 0">Showing the first 10 ${partial ? "rows" : `of ${lines.length - 1} rows`}.</p>` : "";
     return `<div style="overflow-x:auto"><table style="font-size:11px"><thead><tr>${thCells}</tr></thead><tbody>${bodyRows}</tbody></table></div>${truncNote}`;
   }
 
@@ -4678,6 +4822,9 @@ requests.post("${location.origin}/api/v1/datasets/my-dataset/versions",
     }
     return pairs;
   }
+
+  // Used by traces.js.
+  window.LMF = { copy: copyText };
 
   document.addEventListener("DOMContentLoaded", () => App.init());
 })();

@@ -136,6 +136,9 @@ func (NopStore) ListPromptVersions(context.Context, string, string) ([]*model.Pr
 	return nil, nil
 }
 func (NopStore) SetPromptAlias(context.Context, string, string, string, int64) error { return nil }
+func (NopStore) ListPromptAliases(context.Context, string, string) (map[string]int64, error) {
+	return nil, nil
+}
 func (NopStore) GetPromptByAlias(context.Context, string, string, string) (*model.Prompt, error) {
 	return nil, store.ErrNotFound
 }
